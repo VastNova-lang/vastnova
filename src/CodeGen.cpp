@@ -1,6 +1,7 @@
 #include "CodeGen.h"
 #include "vastnova_types.h"
 #include <llvm/ADT/APFloat.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
@@ -21,6 +22,8 @@
 #include <memory>
 #include <climits>
 #include <string>
+
+static_assert(LLVM_VERSION_MAJOR == 18, "VastNova requires LLVM 18");
 
 namespace vastnova {
 
@@ -377,13 +380,9 @@ private:
     }
 
     static std::string apIntToString(const llvm::APInt& value, bool isSigned) {
-#if LLVM_VERSION_MAJOR >= 16
         llvm::SmallVector<char, 64> buffer;
         value.toString(buffer, 10, isSigned);
         return std::string(buffer.begin(), buffer.end());
-#else
-        return value.toString(10, isSigned);
-#endif
     }
 
     static double apIntToDouble(const llvm::APInt& value, bool isSigned) {

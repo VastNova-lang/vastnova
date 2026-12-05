@@ -649,3 +649,15 @@ print("max(-5, 2) =", max(-5, 2))
 ## 16. Further Reading
 
 For compiler internals, see the source code in the [`src/`](../src/) and [`include/`](../include/) directories.
+
+## 17. Compiler Toolchain
+
+VastNova is built against LLVM 18 and uses the LLVM 18 C++ API. Building the
+compiler requires LLVM 18.x development headers, a `llvm-config-18` binary (or a
+`llvm-config` that reports LLVM 18.x), and `clang` 18 for compiling the generated
+LLVM IR.
+
+The build script checks the version reported by `llvm-config` and refuses to build
+with any other LLVM release. Set `LLVM_CONFIG` to point at a specific
+`llvm-config` executable. The generated IR uses LLVM 18 opaque pointers.
+

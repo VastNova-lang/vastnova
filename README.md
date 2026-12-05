@@ -6,9 +6,14 @@ VastNova is a lightweight, statically typed programming language that compiles d
 
 ### Prerequisites
 - C++17 compiler (GCC or Clang)
-- LLVM (≥ 14) with development headers
-- `clang` (to compile generated IR)
-- `llvm-config`
+- LLVM 18.x with development headers
+- `clang` 18 (to compile generated IR)
+- `llvm-config-18` or a `llvm-config` that reports LLVM 18.x
+
+VastNova targets the LLVM 18 C++ API. `build.sh` verifies the LLVM version and
+stops with an error when it is not 18.x. Set `LLVM_CONFIG` to select a specific
+`llvm-config` binary. On Debian and Ubuntu, the required packages are
+`llvm-18-dev`, `clang-18`, and `llvm-18`.
 
 ### Build
 Clone the repository and run the build script:
