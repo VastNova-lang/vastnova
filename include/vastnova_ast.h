@@ -33,6 +33,9 @@ enum class NodeType {
 
 struct ASTNode {
     NodeType type;
+    std::string file;
+    int line = 0;
+    int column = 0;
     ASTNode(NodeType t) : type(t) {}
     virtual ~ASTNode() = default;
 };

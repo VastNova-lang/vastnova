@@ -1,0 +1,3 @@
+var u : u8 = 2
+var a = [1, u]
+print(a[0])

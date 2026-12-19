@@ -1,0 +1,10 @@
+var i = 0
+var s = ""
+while i < 1000 {
+    s = s + "x"
+    i = i + 1
+}
+print(i, s[0] == "x", s[999] == "x")
+let a = "hello"
+let b = a + " world"
+print(b)

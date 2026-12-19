@@ -1,0 +1,18 @@
+import "std/bool.vn"
+
+let global_const = 5
+var global_var = 7
+
+fn read() -> i32 {
+    return global_const + global_var + true
+}
+
+let x = 1
+if 1 {
+    var x = 2
+    print(x)
+    x = 3
+    print(x)
+}
+print(x)
+print(read())

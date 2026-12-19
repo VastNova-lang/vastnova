@@ -8,12 +8,20 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/MC/TargetRegistry.h>
+#include <llvm/Target/TargetMachine.h>
+#include <llvm/Target/TargetOptions.h>
+#include <llvm/TargetParser/Host.h>
+#include <llvm/TargetParser/Triple.h>
+#include <llvm/Support/TargetSelect.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/Support/Casting.h>
 #include <sstream>
 #include <map>
@@ -22,33 +30,87 @@
 #include <memory>
 #include <climits>
 #include <string>
+#include <optional>
+#include <functional>
 
 static_assert(LLVM_VERSION_MAJOR == 18, "VastNova requires LLVM 18");
 
 namespace vastnova {
 
 class LLVMCodeGen {
+    struct Symbol {
+        bool isConst = false;
+        llvm::Value* storage = nullptr;
+        llvm::Constant* constant = nullptr;
+        llvm::Value* ownedFlag = nullptr;
+        llvm::Value* stringCapacity = nullptr;
+        TypeInfo type;
+    };
+    struct ExprResult {
+        llvm::Value* value = nullptr;
+        TypeInfo type;
+        bool fresh = false;
+    };
+
     llvm::LLVMContext context;
     std::unique_ptr<llvm::Module> module;
     std::unique_ptr<llvm::IRBuilder<>> builder;
-    llvm::Function* mainFunc;
-    llvm::BasicBlock* entryBB;
-    std::vector<std::map<std::string, llvm::AllocaInst*>> varScopes;
-    std::vector<std::map<std::string, TypeInfo>> varTypeScopes;
-    std::vector<std::map<std::string, llvm::Constant*>> constScopes;
-    std::vector<std::map<std::string, TypeInfo>> constTypeScopes;
+    llvm::Function* currentFunction = nullptr;
+    std::vector<std::map<std::string, Symbol>> scopes;
     std::vector<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>> loopStack;
     std::map<std::string, TypeInfo> functionReturnTypes;
     std::map<std::string, std::vector<TypeInfo>> functionParamTypes;
+    std::map<std::string, llvm::Constant*> formatCache;
+    llvm::Constant* emptyString = nullptr;
+    std::set<std::string> appendSafeVars;
+    std::map<std::string, std::pair<llvm::Value*, llvm::Value*>>
+        preparedAppendState;
     std::string currentReturnType;
     TypeInfo currentReturnInfo;
-    TypeInfo lastExprType;
     bool inMain = true;
     bool hadError = false;
+    bool quadMathDeclared = false;
+    std::string currentFile;
+    int currentLine = 0;
+    int currentColumn = 0;
+
+    struct ScopedLocation {
+        LLVMCodeGen& codegen;
+        std::string file;
+        int line;
+        int column;
+        ScopedLocation(LLVMCodeGen& cg, const ASTNode* node)
+            : codegen(cg), file(cg.currentFile), line(cg.currentLine),
+              column(cg.currentColumn) {
+            if (!node) return;
+            codegen.currentFile = node->file;
+            codegen.currentLine = node->line;
+            codegen.currentColumn = node->column;
+        }
+        ~ScopedLocation() {
+            codegen.currentFile = file;
+            codegen.currentLine = line;
+            codegen.currentColumn = column;
+        }
+    };
 
 public:
     LLVMCodeGen() : module(std::make_unique<llvm::Module>("vastnova", context)),
-                    builder(std::make_unique<llvm::IRBuilder<>>(context)) {}
+                    builder(std::make_unique<llvm::IRBuilder<>>(context)) {
+        std::string triple = llvm::sys::getDefaultTargetTriple();
+        module->setTargetTriple(triple);
+        llvm::InitializeNativeTarget();
+        std::string targetError;
+        const llvm::Target* target =
+            llvm::TargetRegistry::lookupTarget(triple, targetError);
+        if (target) {
+            llvm::TargetOptions options;
+            std::unique_ptr<llvm::TargetMachine> machine(
+                target->createTargetMachine(triple, "generic", "",
+                                            options, std::nullopt));
+            if (machine) module->setDataLayout(machine->createDataLayout());
+        }
+    }
 
     std::string generate(const Program& prog) {
         std::vector<const FunctionDecl*> funcs;
@@ -62,13 +124,14 @@ public:
 
         llvm::FunctionType* mainType = llvm::FunctionType::get(
             llvm::Type::getInt32Ty(context), false);
-        mainFunc = llvm::Function::Create(mainType, llvm::Function::ExternalLinkage,
-                                          "main", module.get());
+        currentFunction = llvm::Function::Create(
+            mainType, llvm::Function::ExternalLinkage, "main", module.get());
 
         std::vector<const FunctionDecl*> validFuncs;
         std::set<std::string> declaredFunctions;
 
         for (auto* f : funcs) {
+            ScopedLocation guard(*this, f);
             if (f->name == "main") {
                 error("function name 'main' is reserved");
                 continue;
@@ -115,45 +178,62 @@ public:
             validFuncs.push_back(f);
         }
 
-        entryBB = llvm::BasicBlock::Create(context, "entry", mainFunc);
-        builder->SetInsertPoint(entryBB);
+        llvm::BasicBlock* mainEntry =
+            llvm::BasicBlock::Create(context, "entry", currentFunction);
+        builder->SetInsertPoint(mainEntry);
 
         declarePrintf();
-        declareScanf();
         declareStringFunctions();
+        declareRuntimeFunctions();
 
         currentReturnType = "void";
         currentReturnInfo = TypeInfo::voidType();
         inMain = true;
         pushScope();
+        computeAppendSafeVars(mainStmts, funcs, appendSafeVars);
+        prepareAppendState();
         for (auto* s : mainStmts) compileStmt(s);
-        builder->CreateRet(llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 0));
-        popScope();
+        if (!builder->GetInsertBlock()->getTerminator())
+            builder->CreateRet(
+                llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 0));
 
         inMain = false;
         for (auto* f : validFuncs) {
+            ScopedLocation guard(*this, f);
             auto* fn = module->getFunction(f->name);
             auto* bb = llvm::BasicBlock::Create(context, "entry", fn);
 
             auto savedLoopStack = std::move(loopStack);
-            auto* savedMainFunc = mainFunc;
+            auto* savedFunction = currentFunction;
             auto  savedRetType  = currentReturnType;
             auto  savedRetInfo  = currentReturnInfo;
 
             loopStack.clear();
-            mainFunc = fn;
+            currentFunction = fn;
             currentReturnType = f->returnType;
             currentReturnInfo = functionReturnTypes[f->name];
 
             builder->SetInsertPoint(bb);
             pushScope();
+            {
+                std::vector<const ASTNode*> functionRoots;
+                auto* bodyBlock = static_cast<Block*>(f->body.get());
+                if (bodyBlock) {
+                    for (auto& statement : bodyBlock->statements)
+                        functionRoots.push_back(statement.get());
+                }
+                std::vector<const FunctionDecl*> noExcluded;
+                computeAppendSafeVars(functionRoots, noExcluded,
+                                      appendSafeVars);
+                prepareAppendState();
+            }
 
             auto argIt = fn->arg_begin();
             size_t paramIndex = 0;
             for (auto& p : f->params) {
                 const TypeInfo& pt = functionParamTypes[f->name][paramIndex++];
                 llvm::Type* pty = llvmTypeFor(pt);
-                auto* alloca = builder->CreateAlloca(pty, nullptr, p.name);
+                auto* alloca = createEntryAlloca(pty, p.name);
                 builder->CreateStore(&*argIt, alloca);
                 declareVar(p.name, alloca, pt);
                 ++argIt;
@@ -170,16 +250,24 @@ public:
                     warn("function '" + f->name +
                          "' may not return a value on all paths");
                 }
-                addDefaultReturn(f->returnType);
+                addDefaultReturn(currentReturnInfo);
             }
 
             popScope();
             loopStack = std::move(savedLoopStack);
-            mainFunc  = savedMainFunc;
+            currentFunction = savedFunction;
             currentReturnType = savedRetType;
             currentReturnInfo = savedRetInfo;
+
+            llvm::EliminateUnreachableBlocks(*fn);
         }
 
+        if (hadError) {
+            throw std::runtime_error("code generation failed");
+        }
+        llvm::Function* mainFn = module->getFunction("main");
+        if (mainFn) llvm::EliminateUnreachableBlocks(*mainFn);
+        pruneUnusedDeclarations();
         if (llvm::verifyModule(*module, &llvm::errs())) {
             error("module verification failed");
         }
@@ -194,98 +282,507 @@ public:
     }
 
 private:
+    void printLocation(const char* kind, const std::string& msg) {
+        llvm::errs() << kind << ": ";
+        if (!currentFile.empty()) llvm::errs() << currentFile << ":";
+        if (currentLine > 0)
+            llvm::errs() << currentLine << ":" << currentColumn << ": ";
+        llvm::errs() << msg << "\n";
+    }
+
     void error(const std::string& msg) {
-        llvm::errs() << "Error: " << msg << "\n";
+        printLocation("Error", msg);
         hadError = true;
     }
 
     void warn(const std::string& msg) {
-        llvm::errs() << "Warning: " << msg << "\n";
+        printLocation("Warning", msg);
     }
 
-    void pushVarScope() {
-        varScopes.emplace_back();
-        varTypeScopes.emplace_back();
+    void pushScope() { scopes.emplace_back(); }
+    void popScope() {
+        if (!scopes.empty()) scopes.pop_back();
     }
-    void popVarScope() {
-        if (!varScopes.empty()) varScopes.pop_back();
-        if (!varTypeScopes.empty()) varTypeScopes.pop_back();
-    }
-    void pushConstScope() {
-        constScopes.emplace_back();
-        constTypeScopes.emplace_back();
-    }
-    void popConstScope() {
-        if (!constScopes.empty()) constScopes.pop_back();
-        if (!constTypeScopes.empty()) constTypeScopes.pop_back();
-    }
-    void pushScope()      { pushVarScope(); pushConstScope(); }
-    void popScope()       { popVarScope(); popConstScope(); }
 
-    llvm::AllocaInst* lookupVar(const std::string& name) {
-        for (auto it = varScopes.rbegin(); it != varScopes.rend(); ++it) {
-            auto f = it->find(name);
-            if (f != it->end()) return f->second;
+    const Symbol* lookupSymbol(const std::string& name) const {
+        for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+            auto found = it->find(name);
+            if (found != it->end()) return &found->second;
         }
         return nullptr;
     }
 
-    TypeInfo lookupVarType(const std::string& name) {
-        for (auto it = varTypeScopes.rbegin(); it != varTypeScopes.rend(); ++it) {
-            auto f = it->find(name);
-            if (f != it->end()) return f->second;
-        }
-        return TypeInfo{};
+    llvm::Value* lookupVar(const std::string& name) const {
+        const Symbol* symbol = lookupSymbol(name);
+        if (!symbol || symbol->isConst) return nullptr;
+        return symbol->storage;
     }
 
-    llvm::Constant* lookupConst(const std::string& name) {
-        for (auto it = constScopes.rbegin(); it != constScopes.rend(); ++it) {
-            auto f = it->find(name);
-            if (f != it->end()) return f->second;
-        }
-        return nullptr;
+    TypeInfo lookupVarType(const std::string& name) const {
+        const Symbol* symbol = lookupSymbol(name);
+        if (!symbol || symbol->isConst) return TypeInfo{};
+        return symbol->type;
     }
 
-    TypeInfo lookupConstType(const std::string& name) {
-        for (auto it = constTypeScopes.rbegin(); it != constTypeScopes.rend(); ++it) {
-            auto f = it->find(name);
-            if (f != it->end()) return f->second;
-        }
-        return TypeInfo{};
+    llvm::Constant* lookupConst(const std::string& name) const {
+        const Symbol* symbol = lookupSymbol(name);
+        if (!symbol || !symbol->isConst) return nullptr;
+        return symbol->constant;
     }
 
-    bool declareVar(const std::string& name, llvm::AllocaInst* alloca,
+    TypeInfo lookupConstType(const std::string& name) const {
+        const Symbol* symbol = lookupSymbol(name);
+        if (!symbol || !symbol->isConst) return TypeInfo{};
+        return symbol->type;
+    }
+
+    bool declareVar(const std::string& name, llvm::Value* storage,
                     const TypeInfo& type) {
-        if (varScopes.empty()) return false;
-        auto& cur = varScopes.back();
+        if (scopes.empty()) return false;
+        auto& cur = scopes.back();
         if (cur.count(name)) {
             error("variable '" + name + "' already declared in this scope");
             return false;
         }
-        if (!constScopes.empty() && constScopes.back().count(name)) {
-            error("'" + name + "' already declared as a constant in this scope");
-            return false;
-        }
-        cur[name] = alloca;
-        varTypeScopes.back()[name] = type;
+        Symbol symbol;
+        symbol.storage = storage;
+        symbol.type = type;
+        cur[name] = symbol;
         return true;
     }
 
     bool declareConst(const std::string& name, llvm::Constant* c,
                       const TypeInfo& type) {
-        if (constScopes.empty()) return false;
-        auto& cur = constScopes.back();
+        if (scopes.empty()) return false;
+        auto& cur = scopes.back();
         if (cur.count(name)) {
             error("constant '" + name + "' already declared in this scope");
             return false;
         }
-        if (!varScopes.empty() && varScopes.back().count(name)) {
-            error("'" + name + "' already declared as a variable in this scope");
-            return false;
-        }
-        cur[name] = c;
-        constTypeScopes.back()[name] = type;
+        Symbol symbol;
+        symbol.isConst = true;
+        symbol.constant = c;
+        symbol.type = type;
+        cur[name] = symbol;
         return true;
+    }
+
+    void attachAppendState(const std::string& name, llvm::Value* flag,
+                           llvm::Value* capacity) {
+        if (scopes.empty()) return;
+        auto found = scopes.back().find(name);
+        if (found == scopes.back().end()) return;
+        found->second.ownedFlag = flag;
+        found->second.stringCapacity = capacity;
+    }
+
+    void prepareAppendState() {
+        preparedAppendState.clear();
+        for (const auto& name : appendSafeVars) {
+            auto* ownedFlag = createEntryAlloca(
+                llvm::Type::getInt1Ty(context), "owned_flag");
+            auto* capacity = createEntryAlloca(
+                llvm::Type::getInt64Ty(context), "string_capacity");
+            builder->CreateStore(llvm::ConstantInt::getFalse(context),
+                                 ownedFlag);
+            builder->CreateStore(
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0),
+                capacity);
+            preparedAppendState[name] = {ownedFlag, capacity};
+        }
+    }
+
+    void emitFreeIfOwned(llvm::Value* pointer, llvm::Value* ownedFlag) {
+        llvm::BasicBlock* freeBB = llvm::BasicBlock::Create(
+            context, "string_free", currentFunction);
+        llvm::BasicBlock* continueBB = llvm::BasicBlock::Create(
+            context, "string_free_continue", currentFunction);
+        builder->CreateCondBr(ownedFlag, freeBB, continueBB);
+        builder->SetInsertPoint(freeBB);
+        builder->CreateCall(module->getFunction("free"), {pointer});
+        builder->CreateBr(continueBB);
+        builder->SetInsertPoint(continueBB);
+    }
+
+    void emitSelfAppend(llvm::Value* storage, llvm::Value* suffix,
+                        llvm::Value* flagPtr, llvm::Value* capacityPtr) {
+        llvm::Value* base =
+            builder->CreateLoad(getInt8PtrTy(), storage, "append_base");
+        llvm::Value* owned =
+            builder->CreateLoad(llvm::Type::getInt1Ty(context), flagPtr,
+                                "append_owned");
+        llvm::BasicBlock* ownedBB = llvm::BasicBlock::Create(
+            context, "append_owned", currentFunction);
+        llvm::BasicBlock* newBB = llvm::BasicBlock::Create(
+            context, "append_new", currentFunction);
+        llvm::BasicBlock* doneBB = llvm::BasicBlock::Create(
+            context, "append_done", currentFunction);
+        builder->CreateCondBr(owned, ownedBB, newBB);
+
+        builder->SetInsertPoint(newBB);
+        auto* newValue = concatStrings(base, suffix);
+        auto* newLength = builder->CreateCall(
+            module->getFunction("strlen"), {newValue}, "append_new_len");
+        auto* newCapacity = builder->CreateAdd(
+            newLength, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 1),
+            "append_new_capacity");
+        builder->CreateStore(newValue, storage);
+        builder->CreateStore(newCapacity, capacityPtr);
+        builder->CreateStore(llvm::ConstantInt::getTrue(context), flagPtr);
+        builder->CreateBr(doneBB);
+
+        builder->SetInsertPoint(ownedBB);
+        auto* baseLength = builder->CreateCall(
+            module->getFunction("strlen"), {base}, "append_base_len");
+        auto* suffixLength = builder->CreateCall(
+            module->getFunction("strlen"), {suffix}, "append_suffix_len");
+        auto* needed = builder->CreateAdd(
+            builder->CreateAdd(baseLength, suffixLength),
+            llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 1),
+            "append_needed");
+        auto* capacity = builder->CreateLoad(
+            llvm::Type::getInt64Ty(context), capacityPtr, "append_capacity");
+        auto* needGrow = builder->CreateICmpUGT(
+            needed, capacity, "append_need_grow");
+        llvm::BasicBlock* growBB = llvm::BasicBlock::Create(
+            context, "append_grow", currentFunction);
+        llvm::BasicBlock* appendBB = llvm::BasicBlock::Create(
+            context, "append_strcat", currentFunction);
+        builder->CreateCondBr(needGrow, growBB, appendBB);
+
+        builder->SetInsertPoint(growBB);
+        auto* doubled = builder->CreateMul(
+            capacity, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 2),
+            "append_doubled");
+        auto* growCapacity = builder->CreateSelect(
+            builder->CreateICmpUGT(needed, doubled, "append_need_double"),
+            needed, doubled, "append_grow_capacity");
+        auto* newBase = builder->CreateCall(
+            module->getFunction("realloc"), {base, growCapacity},
+            "append_realloc");
+        emitAllocationCheck(newBase, "out of memory\n");
+        builder->CreateStore(newBase, storage);
+        builder->CreateStore(growCapacity, capacityPtr);
+        builder->CreateCall(module->getFunction("strcat"),
+                            {newBase, suffix});
+        builder->CreateBr(doneBB);
+
+        builder->SetInsertPoint(appendBB);
+        builder->CreateCall(module->getFunction("strcat"), {base, suffix});
+        builder->CreateBr(doneBB);
+
+        builder->SetInsertPoint(doneBB);
+    }
+
+    llvm::AllocaInst* createEntryAlloca(llvm::Type* type,
+                                        const std::string& name) {
+        return createFunctionEntryAlloca(currentFunction, type, name);
+    }
+
+    llvm::AllocaInst* createFunctionEntryAlloca(llvm::Function* function,
+                                                llvm::Type* type,
+                                                const std::string& name) {
+        llvm::BasicBlock& entry = function->getEntryBlock();
+        llvm::IRBuilder<> entryBuilder(&entry, entry.begin());
+        return entryBuilder.CreateAlloca(type, nullptr, name);
+    }
+
+    llvm::Constant* getEmptyString() {
+        if (!emptyString)
+            emptyString = builder->CreateGlobalString("", "empty_str");
+        return emptyString;
+    }
+
+    llvm::Constant* getFormatString(const std::string& format) {
+        auto found = formatCache.find(format);
+        if (found != formatCache.end()) return found->second;
+        auto* global = builder->CreateGlobalString(format, "fmt");
+        formatCache[format] = global;
+        return global;
+    }
+
+    llvm::Constant* getDefaultConstant(const TypeInfo& info) {
+        llvm::Type* ty = llvmTypeFor(info);
+        if (ty->isIntegerTy()) return llvm::ConstantInt::get(ty, 0);
+        if (ty->isFloatingPointTy()) return llvm::ConstantFP::get(ty, 0.0);
+        if (ty->isPointerTy()) return getEmptyString();
+        if (ty->isArrayTy()) {
+            if (info.elem && info.elem->kind == TypeInfo::Str) {
+                std::vector<llvm::Constant*> values(info.count,
+                                                    getEmptyString());
+                return llvm::ConstantArray::get(
+                    llvm::cast<llvm::ArrayType>(ty), values);
+            }
+            return llvm::ConstantAggregateZero::get(ty);
+        }
+        return llvm::Constant::getNullValue(ty);
+    }
+
+    bool getConstantString(llvm::Value* value, std::string& out) const {
+        auto* global = llvm::dyn_cast<llvm::GlobalVariable>(value);
+        if (!global || !global->isConstant()) return false;
+        auto* data = llvm::dyn_cast<llvm::ConstantDataArray>(
+            global->getInitializer());
+        if (!data || !data->isCString()) return false;
+        out = data->getAsCString().str();
+        return true;
+    }
+
+    static bool containsVariable(const ASTNode* node, const std::string& name) {
+        if (!node) return false;
+        switch (node->type) {
+            case NodeType::Program:
+            case NodeType::Block: {
+                const auto& statements =
+                    node->type == NodeType::Program
+                        ? static_cast<const Program*>(node)->statements
+                        : static_cast<const Block*>(node)->statements;
+                for (const auto& statement : statements)
+                    if (containsVariable(statement.get(), name)) return true;
+                return false;
+            }
+            case NodeType::FunctionDecl:
+                return containsVariable(
+                    static_cast<const FunctionDecl*>(node)->body.get(), name);
+            case NodeType::ReturnStmt:
+                return containsVariable(
+                    static_cast<const ReturnStmt*>(node)->value.get(), name);
+            case NodeType::VarDecl:
+                return static_cast<const VarDecl*>(node)->name == name ||
+                       containsVariable(
+                           static_cast<const VarDecl*>(node)->init.get(), name);
+            case NodeType::ConstDecl:
+                return static_cast<const ConstDecl*>(node)->name == name ||
+                       containsVariable(
+                           static_cast<const ConstDecl*>(node)->init.get(), name);
+            case NodeType::Assign: {
+                auto* assign = static_cast<const Assign*>(node);
+                return assign->name == name ||
+                       containsVariable(assign->target.get(), name) ||
+                       containsVariable(assign->value.get(), name);
+            }
+            case NodeType::PrintStmt: {
+                for (const auto& argument :
+                     static_cast<const PrintStmt*>(node)->args)
+                    if (containsVariable(argument.get(), name)) return true;
+                return false;
+            }
+            case NodeType::IfStmt: {
+                auto* statement = static_cast<const IfStmt*>(node);
+                return containsVariable(statement->condition.get(), name) ||
+                       containsVariable(statement->thenBlock.get(), name) ||
+                       containsVariable(statement->elseBlock.get(), name);
+            }
+            case NodeType::WhileStmt: {
+                auto* statement = static_cast<const WhileStmt*>(node);
+                return containsVariable(statement->condition.get(), name) ||
+                       containsVariable(statement->body.get(), name);
+            }
+            case NodeType::Variable:
+                return static_cast<const Variable*>(node)->name == name;
+            case NodeType::UnaryOp:
+                return containsVariable(
+                    static_cast<const UnaryOp*>(node)->operand.get(), name);
+            case NodeType::BinaryOp: {
+                auto* binary = static_cast<const BinaryOp*>(node);
+                return containsVariable(binary->left.get(), name) ||
+                       containsVariable(binary->right.get(), name);
+            }
+            case NodeType::Call: {
+                for (const auto& argument : static_cast<const Call*>(node)->args)
+                    if (containsVariable(argument.get(), name)) return true;
+                return false;
+            }
+            case NodeType::ArrayLiteral: {
+                for (const auto& element :
+                     static_cast<const ArrayLiteral*>(node)->elements)
+                    if (containsVariable(element.get(), name)) return true;
+                return false;
+            }
+            case NodeType::IndexExpr: {
+                auto* index = static_cast<const IndexExpr*>(node);
+                return containsVariable(index->base.get(), name) ||
+                       containsVariable(index->index.get(), name);
+            }
+            default:
+                return false;
+        }
+    }
+
+    static void checkSafeUsage(const ASTNode* node, const std::string& name,
+                               bool& safe) {
+        if (!node || !safe) return;
+        switch (node->type) {
+            case NodeType::Program:
+            case NodeType::Block: {
+                const auto& statements =
+                    node->type == NodeType::Program
+                        ? static_cast<const Program*>(node)->statements
+                        : static_cast<const Block*>(node)->statements;
+                for (const auto& statement : statements)
+                    checkSafeUsage(statement.get(), name, safe);
+                return;
+            }
+            case NodeType::VarDecl: {
+                auto* declaration = static_cast<const VarDecl*>(node);
+                if (declaration->name == name) {
+                    checkSafeUsage(declaration->init.get(), name, safe);
+                } else if (containsVariable(declaration->init.get(), name)) {
+                    safe = false;
+                }
+                return;
+            }
+            case NodeType::ConstDecl: {
+                if (containsVariable(
+                        static_cast<const ConstDecl*>(node)->init.get(), name))
+                    safe = false;
+                return;
+            }
+            case NodeType::Assign: {
+                auto* assign = static_cast<const Assign*>(node);
+                if (!assign->target && assign->name == name) {
+                    checkSafeUsage(assign->value.get(), name, safe);
+                } else {
+                    if (containsVariable(assign->value.get(), name) ||
+                        containsVariable(assign->target.get(), name))
+                        safe = false;
+                }
+                return;
+            }
+            case NodeType::ReturnStmt:
+                if (containsVariable(
+                        static_cast<const ReturnStmt*>(node)->value.get(),
+                        name))
+                    safe = false;
+                return;
+            case NodeType::Call: {
+                for (const auto& argument : static_cast<const Call*>(node)->args)
+                    if (containsVariable(argument.get(), name)) safe = false;
+                return;
+            }
+            case NodeType::ArrayLiteral: {
+                for (const auto& element :
+                     static_cast<const ArrayLiteral*>(node)->elements)
+                    if (containsVariable(element.get(), name)) safe = false;
+                return;
+            }
+            case NodeType::IfStmt: {
+                auto* statement = static_cast<const IfStmt*>(node);
+                checkSafeUsage(statement->condition.get(), name, safe);
+                checkSafeUsage(statement->thenBlock.get(), name, safe);
+                checkSafeUsage(statement->elseBlock.get(), name, safe);
+                return;
+            }
+            case NodeType::WhileStmt: {
+                auto* statement = static_cast<const WhileStmt*>(node);
+                checkSafeUsage(statement->condition.get(), name, safe);
+                checkSafeUsage(
+                    statement->body.get(), name, safe);
+                return;
+            }
+            case NodeType::PrintStmt: {
+                for (const auto& argument :
+                     static_cast<const PrintStmt*>(node)->args)
+                    checkSafeUsage(argument.get(), name, safe);
+                return;
+            }
+            case NodeType::BinaryOp: {
+                auto* binary = static_cast<const BinaryOp*>(node);
+                checkSafeUsage(binary->left.get(), name, safe);
+                checkSafeUsage(binary->right.get(), name, safe);
+                return;
+            }
+            case NodeType::UnaryOp:
+                checkSafeUsage(
+                    static_cast<const UnaryOp*>(node)->operand.get(), name, safe);
+                return;
+            case NodeType::IndexExpr: {
+                auto* index = static_cast<const IndexExpr*>(node);
+                checkSafeUsage(index->base.get(), name, safe);
+                checkSafeUsage(index->index.get(), name, safe);
+                return;
+            }
+            default:
+                return;
+        }
+    }
+
+    void computeAppendSafeVars(
+        const std::vector<const ASTNode*>& roots,
+        const std::vector<const FunctionDecl*>& excluded,
+        std::set<std::string>& result) const {
+        result.clear();
+        std::map<std::string, int> declarationCounts;
+        std::map<std::string, bool> candidate;
+        std::function<void(const ASTNode*)> collect =
+            [&](const ASTNode* node) {
+                if (!node) return;
+                if (node->type == NodeType::VarDecl) {
+                    auto* declaration = static_cast<const VarDecl*>(node);
+                    ++declarationCounts[declaration->name];
+                    bool stringType =
+                        declaration->type == "str" ||
+                        (declaration->type.empty() && declaration->init &&
+                         (declaration->init->type == NodeType::StringLit ||
+                          declaration->init->type == NodeType::IndexExpr ||
+                          declaration->init->type == NodeType::BinaryOp ||
+                          (declaration->init->type == NodeType::Call &&
+                           (static_cast<const Call*>(declaration->init.get())->name ==
+                                "input" ||
+                            static_cast<const Call*>(declaration->init.get())->name ==
+                                "str"))));
+                    candidate[declaration->name] = stringType;
+                }
+                if (node->type == NodeType::Program ||
+                    node->type == NodeType::Block) {
+                    const auto& statements =
+                        node->type == NodeType::Program
+                            ? static_cast<const Program*>(node)->statements
+                            : static_cast<const Block*>(node)->statements;
+                    for (const auto& statement : statements)
+                        collect(statement.get());
+                } else if (node->type == NodeType::FunctionDecl) {
+                    collect(static_cast<const FunctionDecl*>(node)->body.get());
+                } else if (node->type == NodeType::IfStmt) {
+                    auto* statement = static_cast<const IfStmt*>(node);
+                    collect(statement->thenBlock.get());
+                    collect(statement->elseBlock.get());
+                } else if (node->type == NodeType::WhileStmt) {
+                    collect(static_cast<const WhileStmt*>(node)->body.get());
+                }
+            };
+        for (const auto* root : roots) collect(root);
+
+        for (const auto& entry : declarationCounts) {
+            if (entry.second != 1) continue;
+            const std::string& name = entry.first;
+            if (!candidate[name]) continue;
+            bool safe = true;
+            for (const auto* root : roots)
+                checkSafeUsage(root, name, safe);
+            for (const auto* function : excluded) {
+                if (containsVariable(function->body.get(), name)) {
+                    safe = false;
+                    break;
+                }
+            }
+            if (safe) result.insert(name);
+        }
+    }
+
+    void pruneUnusedDeclarations() {
+        std::vector<llvm::Function*> deadFunctions;
+        for (llvm::Function& function : module->functions()) {
+            if (function.isDeclaration() && function.use_empty())
+                deadFunctions.push_back(&function);
+        }
+        for (auto* function : deadFunctions) function->eraseFromParent();
+        std::vector<llvm::GlobalVariable*> deadGlobals;
+        for (llvm::GlobalVariable& global : module->globals()) {
+            if (global.hasLocalLinkage() && global.use_empty())
+                deadGlobals.push_back(&global);
+        }
+        for (auto* global : deadGlobals) global->eraseFromParent();
     }
 
 
@@ -331,22 +828,8 @@ private:
         }
     }
 
-    llvm::Type* mapType(const TypeInfo& type) {
-        return llvmTypeFor(type);
-    }
-
-    llvm::Type* mapType(const std::string& t) {
-        TypeInfo type;
-        std::string parseError;
-        if (!parseTypeInfo(t, type, parseError)) {
-            error(parseError);
-            return llvm::Type::getInt32Ty(context);
-        }
-        return llvmTypeFor(type);
-    }
-
-    void addDefaultReturn(const std::string& retType) {
-        llvm::Type* ty = mapType(retType);
+    void addDefaultReturn(const TypeInfo& info) {
+        llvm::Type* ty = llvmTypeFor(info);
         if (ty->isVoidTy()) {
             builder->CreateRetVoid();
         } else if (ty->isIntegerTy()) {
@@ -354,26 +837,39 @@ private:
         } else if (ty->isFloatingPointTy()) {
             builder->CreateRet(llvm::ConstantFP::get(ty, 0.0));
         } else if (ty->isPointerTy()) {
-            auto* empty = builder->CreateGlobalString("", "empty_ret_str");
-            builder->CreateRet(builder->CreatePointerCast(empty, ty));
+            builder->CreateRet(getEmptyString());
         } else if (ty->isArrayTy()) {
-            builder->CreateRet(llvm::ConstantAggregateZero::get(ty));
+            if (info.elem && info.elem->kind == TypeInfo::Str) {
+                std::vector<llvm::Constant*> values(info.count,
+                                                    getEmptyString());
+                builder->CreateRet(llvm::ConstantArray::get(
+                    llvm::cast<llvm::ArrayType>(ty), values));
+            } else {
+                builder->CreateRet(llvm::ConstantAggregateZero::get(ty));
+            }
         } else {
             builder->CreateRetVoid();
         }
     }
 
-    void storeDefaultValue(llvm::AllocaInst* alloca, llvm::Type* ty) {
+    void storeDefaultValue(llvm::Value* storage, const TypeInfo& info) {
+        llvm::Type* ty = llvmTypeFor(info);
         if (ty->isIntegerTy()) {
-            builder->CreateStore(llvm::ConstantInt::get(ty, 0), alloca);
+            builder->CreateStore(llvm::ConstantInt::get(ty, 0), storage);
         } else if (ty->isFloatingPointTy()) {
-            builder->CreateStore(llvm::ConstantFP::get(ty, 0.0), alloca);
+            builder->CreateStore(llvm::ConstantFP::get(ty, 0.0), storage);
         } else if (ty->isPointerTy()) {
-            auto* empty = builder->CreateGlobalString("", "empty_str");
-            builder->CreateStore(
-                builder->CreatePointerCast(empty, getInt8PtrTy()), alloca);
+            builder->CreateStore(getEmptyString(), storage);
         } else if (ty->isArrayTy()) {
-            builder->CreateStore(llvm::ConstantAggregateZero::get(ty), alloca);
+            if (info.elem && info.elem->kind == TypeInfo::Str) {
+                std::vector<llvm::Constant*> values(info.count,
+                                                    getEmptyString());
+                builder->CreateStore(llvm::ConstantArray::get(
+                    llvm::cast<llvm::ArrayType>(ty), values), storage);
+            } else {
+                builder->CreateStore(
+                    llvm::ConstantAggregateZero::get(ty), storage);
+            }
         } else {
             error("cannot initialize a variable of this type");
         }
@@ -428,23 +924,23 @@ private:
         std::string prefix = where.empty() ? std::string() : where + ": ";
 
         if (from.kind == TypeInfo::Invalid || to.kind == TypeInfo::Invalid)
-            return value;
+            return nullptr;
 
         if (from.kind == TypeInfo::Array || to.kind == TypeInfo::Array) {
             error(prefix + "array values cannot be converted");
-            return value;
+            return nullptr;
         }
         if (from.kind == TypeInfo::Void || to.kind == TypeInfo::Void) {
             error(prefix + "cannot convert '" + from.name() + "' to '" +
                   to.name() + "'");
-            return value;
+            return nullptr;
         }
         if (from.kind == TypeInfo::Str || to.kind == TypeInfo::Str) {
             if (from.kind == TypeInfo::Str && to.kind == TypeInfo::Str)
                 return value;
             error(prefix + "cannot convert '" + from.name() + "' to '" +
                   to.name() + "'");
-            return value;
+            return nullptr;
         }
 
         if (from.kind == TypeInfo::Int && to.kind == TypeInfo::Int) {
@@ -456,18 +952,18 @@ private:
                     error(prefix + "constant " +
                           apIntToString(constant->getValue(), !from.isUnsigned) +
                           " does not fit in type '" + to.name() + "'");
-                    return value;
+                    return nullptr;
                 }
                 if (from.isUnsigned != to.isUnsigned) {
                     error(prefix + "cannot implicitly convert '" + from.name() +
                           "' to '" + to.name() +
                           "' because it changes signedness; use int() or uint()");
-                    return value;
+                    return nullptr;
                 }
                 if (to.bits < from.bits) {
                     error(prefix + "narrowing from '" + from.name() + "' to '" +
                           to.name() + "' requires an explicit conversion");
-                    return value;
+                    return nullptr;
                 }
             }
             llvm::Type* targetTy = llvm::Type::getIntNTy(context, to.bits);
@@ -489,11 +985,15 @@ private:
             if (!explicitConversion) {
                 error(prefix + "converting '" + from.name() + "' to '" +
                       to.name() + "' requires int() or uint()");
-                return value;
+                return nullptr;
             }
             llvm::Type* targetTy = llvmTypeFor(to);
-            return to.isUnsigned ? builder->CreateFPToUI(value, targetTy)
-                                 : builder->CreateFPToSI(value, targetTy);
+            llvm::Function* saturating = llvm::Intrinsic::getDeclaration(
+                module.get(),
+                to.isUnsigned ? llvm::Intrinsic::fptoui_sat
+                              : llvm::Intrinsic::fptosi_sat,
+                {targetTy, value->getType()});
+            return builder->CreateCall(saturating, {value}, "fp_to_int");
         }
 
         if (from.kind == TypeInfo::Float && to.kind == TypeInfo::Float) {
@@ -507,7 +1007,7 @@ private:
 
         error(prefix + "cannot convert '" + from.name() + "' to '" +
               to.name() + "'");
-        return value;
+        return nullptr;
     }
 
     llvm::Constant* convertConstantTyped(llvm::Constant* constant,
@@ -523,7 +1023,7 @@ private:
                 error("constant '" + name + "' value " +
                       apIntToString(ci->getValue(), !from.isUnsigned) +
                       " does not fit in type '" + to.name() + "'");
-                return constant;
+                return nullptr;
             }
             if (to.kind == TypeInfo::Float) {
                 double number =
@@ -539,11 +1039,11 @@ private:
                 error("constant '" + name + "' of type '" + from.name() +
                       "' requires an explicit conversion to '" + to.name() +
                       "' with int() or uint()");
-                return constant;
+                return nullptr;
             }
         }
         error("constant '" + name + "' has an incompatible declared type");
-        return constant;
+        return nullptr;
     }
 
     bool mergeNumericTypes(TypeInfo& leftType, TypeInfo& rightType,
@@ -584,13 +1084,20 @@ private:
             return false;
         }
 
+        std::string adaptationHint;
         auto adaptConstant = [&](TypeInfo& from, TypeInfo& to,
                                  llvm::Value*& value) -> bool {
             auto* constant = llvm::dyn_cast<llvm::ConstantInt>(value);
             if (!constant || to.kind != TypeInfo::Int) return false;
             bool ok = false;
             auto* converted = convertConstantInt(constant, from, to, ok);
-            if (!ok) return false;
+            if (!ok) {
+                if (adaptationHint.empty())
+                    adaptationHint = "constant " +
+                        apIntToString(constant->getValue(), !from.isUnsigned) +
+                        " does not fit in '" + to.name() + "'";
+                return false;
+            }
             value = converted;
             from = to;
             return true;
@@ -608,9 +1115,15 @@ private:
         }
 
         if (leftType.isUnsigned != rightType.isUnsigned) {
-            error = "cannot mix signed '" + leftType.name() +
-                    "' with unsigned '" + rightType.name() +
+            const std::string& signedName =
+                leftType.isUnsigned ? rightType.name() : leftType.name();
+            const std::string& unsignedName =
+                leftType.isUnsigned ? leftType.name() : rightType.name();
+            error = "cannot mix signed '" + signedName + "' with unsigned '" +
+                    unsignedName +
                     "'; convert one operand explicitly with int() or uint()";
+            if (!adaptationHint.empty())
+                error += " (" + adaptationHint + ")";
             return false;
         }
 
@@ -627,7 +1140,7 @@ private:
             return builder->CreateICmpNE(
                 v, llvm::ConstantInt::get(ty, 0), "cond");
         if (ty->isFloatingPointTy())
-            return builder->CreateFCmpONE(
+            return builder->CreateFCmpUNE(
                 v, llvm::ConstantFP::get(ty, 0.0), "fcond");
         if (ty->isPointerTy())
             return builder->CreateICmpNE(
@@ -637,6 +1150,69 @@ private:
         return nullptr;
     }
 
+    llvm::Value* emitCheckedDivision(llvm::Value* left, llvm::Value* right,
+                                     const TypeInfo& type) {
+        auto* rightConstant = llvm::dyn_cast<llvm::ConstantInt>(right);
+        auto* leftConstant = llvm::dyn_cast<llvm::ConstantInt>(left);
+        if (rightConstant && rightConstant->isZero()) {
+            error("division by zero");
+            return nullptr;
+        }
+        bool signedType = !type.isUnsigned;
+        if (signedType && rightConstant && rightConstant->isMinusOne() &&
+            leftConstant &&
+            leftConstant->getValue() ==
+                llvm::APInt::getSignedMinValue(type.bits)) {
+            error("integer division overflow");
+            return nullptr;
+        }
+
+        bool needZeroCheck = !rightConstant;
+        bool needOverflowCheck =
+            signedType && (rightConstant ? rightConstant->isMinusOne() : true);
+        if (!needZeroCheck && !needOverflowCheck) {
+            return signedType ? builder->CreateSDiv(left, right, "divtmp")
+                              : builder->CreateUDiv(left, right, "divtmp");
+        }
+
+        llvm::Type* intTy = right->getType();
+        llvm::BasicBlock* okBB = llvm::BasicBlock::Create(
+            context, "div_ok", currentFunction);
+        if (needZeroCheck) {
+            llvm::BasicBlock* zeroBB = llvm::BasicBlock::Create(
+                context, "div_zero", currentFunction);
+            llvm::BasicBlock* nextBB = needOverflowCheck
+                ? llvm::BasicBlock::Create(context, "div_check", currentFunction)
+                : okBB;
+            auto* isZero = builder->CreateICmpEQ(
+                right, llvm::ConstantInt::get(intTy, 0), "div_is_zero");
+            builder->CreateCondBr(isZero, zeroBB, nextBB);
+            builder->SetInsertPoint(zeroBB);
+            emitRuntimeError("division by zero\n");
+            if (needOverflowCheck) builder->SetInsertPoint(nextBB);
+        }
+        if (needOverflowCheck) {
+            llvm::BasicBlock* overflowBB = llvm::BasicBlock::Create(
+                context, "div_overflow", currentFunction);
+            auto* isMin = builder->CreateICmpEQ(
+                left, llvm::ConstantInt::get(
+                          intTy, llvm::APInt::getSignedMinValue(type.bits)),
+                "div_is_min");
+            auto* isMinusOne = builder->CreateICmpEQ(
+                right, llvm::ConstantInt::get(
+                           intTy, llvm::APInt::getAllOnes(type.bits)),
+                "div_is_minus_one");
+            auto* overflow = builder->CreateAnd(isMin, isMinusOne,
+                                                "div_overflow_value");
+            builder->CreateCondBr(overflow, overflowBB, okBB);
+            builder->SetInsertPoint(overflowBB);
+            emitRuntimeError("integer division overflow\n");
+        }
+        builder->SetInsertPoint(okBB);
+        return signedType ? builder->CreateSDiv(left, right, "divtmp")
+                          : builder->CreateUDiv(left, right, "divtmp");
+    }
+
     void declarePrintf() {
         std::vector<llvm::Type*> args = {getInt8PtrTy()};
         llvm::FunctionType* fnType = llvm::FunctionType::get(
@@ -644,18 +1220,14 @@ private:
         module->getOrInsertFunction("printf", fnType);
     }
 
-    void declareScanf() {
-        std::vector<llvm::Type*> args = {getInt8PtrTy()};
-        llvm::FunctionType* fnType = llvm::FunctionType::get(
-            llvm::Type::getInt32Ty(context), args, true);
-        module->getOrInsertFunction("scanf", fnType);
-    }
-
     void declareStringFunctions() {
         std::vector<llvm::Type*> mallocArgs = {llvm::Type::getInt64Ty(context)};
         llvm::FunctionType* mallocType = llvm::FunctionType::get(
             getInt8PtrTy(), mallocArgs, false);
         module->getOrInsertFunction("malloc", mallocType);
+        llvm::FunctionType* freeType = llvm::FunctionType::get(
+            llvm::Type::getVoidTy(context), {getInt8PtrTy()}, false);
+        module->getOrInsertFunction("free", freeType);
 
         std::vector<llvm::Type*> strcpyArgs = {getInt8PtrTy(), getInt8PtrTy()};
         llvm::FunctionType* strcpyType = llvm::FunctionType::get(
@@ -691,15 +1263,104 @@ private:
             llvm::Type::getInt32Ty(context), getcharArgs, false);
         module->getOrInsertFunction("getchar", getcharType);
 
-        std::vector<llvm::Type*> atoiArgs = {getInt8PtrTy()};
-        llvm::FunctionType* atoiType = llvm::FunctionType::get(
-            llvm::Type::getInt32Ty(context), atoiArgs, false);
-        module->getOrInsertFunction("atoi", atoiType);
-
         std::vector<llvm::Type*> atofArgs = {getInt8PtrTy()};
         llvm::FunctionType* atofType = llvm::FunctionType::get(
             llvm::Type::getDoubleTy(context), atofArgs, false);
         module->getOrInsertFunction("atof", atofType);
+    }
+
+    void declareRuntimeFunctions() {
+        llvm::FunctionType* writeType = llvm::FunctionType::get(
+            llvm::Type::getInt64Ty(context),
+            {llvm::Type::getInt32Ty(context), getInt8PtrTy(),
+             llvm::Type::getInt64Ty(context)},
+            false);
+        module->getOrInsertFunction("write", writeType);
+
+        llvm::FunctionType* exitType = llvm::FunctionType::get(
+            llvm::Type::getVoidTy(context),
+            {llvm::Type::getInt32Ty(context)}, false);
+        module->getOrInsertFunction("exit", exitType);
+    }
+
+    void declareQuadMathFunctions() {
+        if (quadMathDeclared) return;
+        quadMathDeclared = true;
+        llvm::FunctionType* snprintfType = llvm::FunctionType::get(
+            llvm::Type::getInt32Ty(context),
+            {getInt8PtrTy(), llvm::Type::getInt64Ty(context), getInt8PtrTy()},
+            true);
+        module->getOrInsertFunction("quadmath_snprintf", snprintfType);
+
+        llvm::FunctionType* strtoType = llvm::FunctionType::get(
+            llvm::Type::getFP128Ty(context),
+            {getInt8PtrTy(), getInt8PtrTy()}, false);
+        module->getOrInsertFunction("strtoflt128", strtoType);
+    }
+
+    void emitRuntimeError(const std::string& message) {
+        auto* text = getFormatString(message);
+        builder->CreateCall(module->getFunction("write"), {
+            llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 2),
+            text,
+            llvm::ConstantInt::get(llvm::Type::getInt64Ty(context),
+                                   static_cast<uint64_t>(message.size()))
+        });
+        builder->CreateCall(module->getFunction("exit"), {
+            llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 1)
+        });
+        builder->CreateUnreachable();
+    }
+
+    llvm::Value* emitBoundsCheckedIndex(llvm::Value* index,
+                                        llvm::Value* length,
+                                        bool signedIndex,
+                                        const char* kind) {
+        unsigned indexBits = index->getType()->getIntegerBitWidth();
+        unsigned workBits = indexBits < 64 ? 64 : indexBits;
+        llvm::Type* workTy = llvm::Type::getIntNTy(context, workBits);
+        if (indexBits < workBits) {
+            index = signedIndex ? builder->CreateSExt(index, workTy, "idx_sext")
+                                : builder->CreateZExt(index, workTy, "idx_zext");
+        }
+        if (length->getType() != workTy)
+            length = builder->CreateZExt(length, workTy, "len_ext");
+
+        llvm::Value* inRange = nullptr;
+        if (signedIndex) {
+            auto* nonNegative = builder->CreateICmpSGE(
+                index, llvm::ConstantInt::get(workTy, 0), "idx_nonneg");
+            auto* belowLength = builder->CreateICmpSLT(
+                index, length, "idx_below_len");
+            inRange = builder->CreateAnd(nonNegative, belowLength,
+                                         "idx_in_range");
+        } else {
+            inRange = builder->CreateICmpULT(index, length, "idx_in_range");
+        }
+
+        llvm::BasicBlock* okBB = llvm::BasicBlock::Create(
+            context, "index_ok", currentFunction);
+        llvm::BasicBlock* errorBB = llvm::BasicBlock::Create(
+            context, "index_error", currentFunction);
+        builder->CreateCondBr(inRange, okBB, errorBB);
+        builder->SetInsertPoint(errorBB);
+        emitRuntimeError(std::string(kind) + " index out of range\n");
+        builder->SetInsertPoint(okBB);
+        return index;
+    }
+
+    void emitAllocationCheck(llvm::Value* pointer, const std::string& message) {
+        llvm::BasicBlock* okBB = llvm::BasicBlock::Create(
+            context, "alloc_ok", currentFunction);
+        llvm::BasicBlock* failBB = llvm::BasicBlock::Create(
+            context, "alloc_fail", currentFunction);
+        auto* isNull = builder->CreateICmpEQ(
+            pointer, llvm::ConstantPointerNull::get(getInt8PtrTy()),
+            "alloc_is_null");
+        builder->CreateCondBr(isNull, failBB, okBB);
+        builder->SetInsertPoint(failBB);
+        emitRuntimeError(message);
+        builder->SetInsertPoint(okBB);
     }
 
     llvm::Function* integerToStringFunction(const TypeInfo& type) {
@@ -745,9 +1406,9 @@ private:
 
         unsigned maxDigits = type.bits / 3 + 3;
         auto* bufferTy = llvm::ArrayType::get(i8Ty, maxDigits);
-        auto* digits = builder->CreateAlloca(bufferTy, nullptr, "digits");
-        auto* magSlot = builder->CreateAlloca(workTy, nullptr, "mag_slot");
-        auto* idxSlot = builder->CreateAlloca(i64Ty, nullptr, "idx_slot");
+        auto* digits = createFunctionEntryAlloca(fn, bufferTy, "digits");
+        auto* magSlot = createFunctionEntryAlloca(fn, workTy, "mag_slot");
+        auto* idxSlot = createFunctionEntryAlloca(fn, i64Ty, "idx_slot");
         builder->CreateStore(magnitude, magSlot);
         builder->CreateStore(llvm::ConstantInt::get(i64Ty, 0), idxSlot);
         builder->CreateBr(loopBB);
@@ -787,9 +1448,10 @@ private:
                 i8Ty, buffer, llvm::ConstantInt::get(i64Ty, 0), "buf0"));
         auto* offset = builder->CreateZExt(negative, i64Ty, "offset");
         auto* outStart = builder->CreateInBoundsGEP(i8Ty, buffer, offset, "out_start");
-        auto* outSlot = builder->CreateAlloca(getInt8PtrTy(), nullptr, "out_slot");
+        auto* outSlot =
+            createFunctionEntryAlloca(fn, getInt8PtrTy(), "out_slot");
         builder->CreateStore(outStart, outSlot);
-        auto* jSlot = builder->CreateAlloca(i64Ty, nullptr, "j_slot");
+        auto* jSlot = createFunctionEntryAlloca(fn, i64Ty, "j_slot");
         builder->CreateStore(finalIdx, jSlot);
         builder->CreateBr(copyHead);
 
@@ -838,25 +1500,62 @@ private:
             llvm::Function::PrivateLinkage, name, module.get());
 
         auto* entry = llvm::BasicBlock::Create(context, "entry", fn);
+        auto* skipBB = llvm::BasicBlock::Create(context, "skip_space", fn);
+        auto* skipBodyBB = llvm::BasicBlock::Create(context, "skip_body", fn);
+        auto* signBB = llvm::BasicBlock::Create(context, "sign", fn);
         auto* loopBB = llvm::BasicBlock::Create(context, "digits", fn);
         auto* bodyBB = llvm::BasicBlock::Create(context, "digit", fn);
         auto* doneBB = llvm::BasicBlock::Create(context, "done", fn);
         builder->SetInsertPoint(entry);
 
         llvm::Argument* argument = fn->arg_begin();
-        auto* first = builder->CreateLoad(i8Ty, argument, "first");
-        auto* negative = builder->CreateICmpEQ(
-            first, llvm::ConstantInt::get(i8Ty, '-'), "negative");
-        auto* start = builder->CreateSelect(
-            negative, llvm::ConstantInt::get(i64Ty, 1),
-            llvm::ConstantInt::get(i64Ty, 0), "start");
-        auto* indexSlot = builder->CreateAlloca(i64Ty, nullptr, "index_slot");
-        auto* valueSlot = builder->CreateAlloca(valueTy, nullptr, "value_slot");
-        auto* negativeSlot = builder->CreateAlloca(
-            llvm::Type::getInt1Ty(context), nullptr, "negative_slot");
-        builder->CreateStore(start, indexSlot);
+        auto* indexSlot = createFunctionEntryAlloca(fn, i64Ty, "index_slot");
+        auto* valueSlot =
+            createFunctionEntryAlloca(fn, valueTy, "value_slot");
+        auto* negativeSlot = createFunctionEntryAlloca(
+            fn, llvm::Type::getInt1Ty(context), "negative_slot");
+        builder->CreateStore(llvm::ConstantInt::get(i64Ty, 0), indexSlot);
         builder->CreateStore(llvm::ConstantInt::get(valueTy, 0), valueSlot);
-        builder->CreateStore(negative, negativeSlot);
+        builder->CreateStore(llvm::ConstantInt::getFalse(context), negativeSlot);
+        builder->CreateBr(skipBB);
+
+        builder->SetInsertPoint(skipBB);
+        auto* skipIndex = builder->CreateLoad(i64Ty, indexSlot, "skip_index");
+        auto* skipPtr = builder->CreateInBoundsGEP(
+            i8Ty, argument, skipIndex, "skip_ptr");
+        auto* skipChar = builder->CreateLoad(i8Ty, skipPtr, "skip_char");
+        llvm::Value* isSpace = llvm::ConstantInt::getFalse(context);
+        for (char spaceChar : {' ', '\t', '\n', '\r', '\v', '\f'}) {
+            isSpace = builder->CreateOr(
+                isSpace,
+                builder->CreateICmpEQ(
+                    skipChar, llvm::ConstantInt::get(i8Ty, spaceChar)),
+                "is_space");
+        }
+        builder->CreateCondBr(isSpace, skipBodyBB, signBB);
+
+        builder->SetInsertPoint(skipBodyBB);
+        builder->CreateStore(
+            builder->CreateAdd(skipIndex, llvm::ConstantInt::get(i64Ty, 1)),
+            indexSlot);
+        builder->CreateBr(skipBB);
+
+        builder->SetInsertPoint(signBB);
+        auto* signIndex = builder->CreateLoad(i64Ty, indexSlot, "sign_index");
+        auto* signPtr = builder->CreateInBoundsGEP(
+            i8Ty, argument, signIndex, "sign_ptr");
+        auto* signChar = builder->CreateLoad(i8Ty, signPtr, "sign_char");
+        auto* isPlus = builder->CreateICmpEQ(
+            signChar, llvm::ConstantInt::get(i8Ty, '+'), "is_plus");
+        auto* isMinus = builder->CreateICmpEQ(
+            signChar, llvm::ConstantInt::get(i8Ty, '-'), "is_minus");
+        auto* hasSign = builder->CreateOr(isPlus, isMinus, "has_sign");
+        auto* signAdvance = builder->CreateSelect(
+            hasSign, llvm::ConstantInt::get(i64Ty, 1),
+            llvm::ConstantInt::get(i64Ty, 0), "sign_advance");
+        builder->CreateStore(
+            builder->CreateAdd(signIndex, signAdvance), indexSlot);
+        builder->CreateStore(isMinus, negativeSlot);
         builder->CreateBr(loopBB);
 
         builder->SetInsertPoint(loopBB);
@@ -907,8 +1606,11 @@ private:
             return builder->CreateCall(fn, {value}, "int_str");
         }
 
-        llvm::Type* bufType = llvm::ArrayType::get(llvm::Type::getInt8Ty(context), 64);
-        auto bufAlloca = builder->CreateAlloca(bufType, nullptr, "str_buf");
+        bool quad = type.kind == TypeInfo::Float && type.bits == 128;
+        unsigned bufferSize = quad ? 5120 : 64;
+        llvm::Type* bufType = llvm::ArrayType::get(
+            llvm::Type::getInt8Ty(context), bufferSize);
+        auto bufAlloca = createEntryAlloca(bufType, "str_buf");
         auto bufPtr = builder->CreatePointerCast(bufAlloca, getInt8PtrTy());
 
         std::string formatStr;
@@ -920,24 +1622,37 @@ private:
                     : builder->CreateSExt(value, llvm::Type::getInt64Ty(context));
             }
         } else if (type.kind == TypeInfo::Float) {
-            formatStr = "%g";
+            if (type.bits == 128) {
+                declareQuadMathFunctions();
+                formatStr = "%Qg";
+            } else {
+                formatStr = "%g";
+            }
             if (type.bits == 16 || type.bits == 32)
                 value = builder->CreateFPExt(value, llvm::Type::getDoubleTy(context));
-            else if (type.bits == 128)
-                value = builder->CreateFPTrunc(value, llvm::Type::getDoubleTy(context));
         } else {
             error("str() cannot convert this value");
             return nullptr;
         }
-        auto formatG = builder->CreateGlobalString(formatStr, "str_fmt");
+        auto formatG = getFormatString(formatStr);
 
-        auto snprintfFn = module->getFunction("snprintf");
-        builder->CreateCall(snprintfFn, {
-            bufPtr,
-            llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 64),
-            formatG,
-            value
-        });
+        if (quad) {
+            builder->CreateCall(module->getFunction("quadmath_snprintf"), {
+                bufPtr,
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(context),
+                                       bufferSize),
+                formatG,
+                value
+            });
+        } else {
+            builder->CreateCall(module->getFunction("snprintf"), {
+                bufPtr,
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(context),
+                                       bufferSize),
+                formatG,
+                value
+            });
+        }
 
         auto strlenFn = module->getFunction("strlen");
         auto actualLen = builder->CreateCall(strlenFn, {bufPtr});
@@ -966,28 +1681,14 @@ private:
         }
         unsigned bits = conversionWidth(call, 32);
         TypeInfo target = TypeInfo::intType(bits, unsignedTarget);
-        auto arg = compileExpr(call->args[0].get());
-        if (!arg) return nullptr;
-        TypeInfo from = lastExprType;
+        ExprResult argument = compileExpr(call->args[0].get());
+        if (!argument.value) return nullptr;
+        auto* arg = argument.value;
+        TypeInfo from = argument.type;
 
         if (from.kind == TypeInfo::Str) {
-            if (bits > 64) {
-                auto* fn = integerFromStringFunction(target);
-                return builder->CreateCall(fn, {arg}, "parsed_int");
-            }
-            auto* i64Ty = llvm::Type::getInt64Ty(context);
-            auto callee = module->getOrInsertFunction(
-                unsignedTarget ? "strtoull" : "strtoll",
-                llvm::FunctionType::get(i64Ty,
-                    {getInt8PtrTy(), getInt8PtrTy(),
-                     llvm::Type::getInt32Ty(context)}, false));
-            auto* parsed = builder->CreateCall(callee, {
-                arg,
-                llvm::ConstantPointerNull::get(getInt8PtrTy()),
-                llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 10)
-            }, "parsed_int");
-            return convertTyped(parsed, TypeInfo::intType(64, unsignedTarget),
-                                target, true, "conversion");
+            auto* fn = integerFromStringFunction(target);
+            return builder->CreateCall(fn, {arg}, "parsed_int");
         }
 
         if (from.kind == TypeInfo::Int || from.kind == TypeInfo::Float)
@@ -1005,11 +1706,19 @@ private:
         }
         unsigned bits = conversionWidth(call, 64);
         TypeInfo target = TypeInfo::floatType(bits);
-        auto arg = compileExpr(call->args[0].get());
-        if (!arg) return nullptr;
-        TypeInfo from = lastExprType;
+        ExprResult argument = compileExpr(call->args[0].get());
+        if (!argument.value) return nullptr;
+        auto* arg = argument.value;
+        TypeInfo from = argument.type;
 
         if (from.kind == TypeInfo::Str) {
+            if (target.bits == 128) {
+                declareQuadMathFunctions();
+                return builder->CreateCall(
+                    module->getFunction("strtoflt128"),
+                    {arg, llvm::ConstantPointerNull::get(getInt8PtrTy())},
+                    "parsed_quad");
+            }
             auto* atofFn = module->getFunction("atof");
             auto* parsed = builder->CreateCall(atofFn, {arg}, "parsed_float");
             return convertTyped(parsed, TypeInfo::floatType(64), target, true,
@@ -1028,14 +1737,13 @@ private:
             error("input() takes at most one prompt argument");
         }
         if (!call->args.empty()) {
-            auto prompt = compileExpr(call->args[0].get());
-            if (prompt) {
-                if (!prompt->getType()->isPointerTy()) {
+            ExprResult prompt = compileExpr(call->args[0].get());
+            if (prompt.value) {
+                if (!prompt.value->getType()->isPointerTy()) {
                     error("input() prompt must be a string");
                 } else {
-                    auto promptFmt = builder->CreateGlobalString("%s", "prompt_fmt");
                     builder->CreateCall(module->getFunction("printf"),
-                                        {promptFmt, prompt});
+                                        {getFormatString("%s"), prompt.value});
                 }
             }
         }
@@ -1046,18 +1754,19 @@ private:
         auto* reallocFn = module->getFunction("realloc");
         auto* getcharFn = module->getFunction("getchar");
         auto* buf0 = builder->CreateCall(mallocFn, {initCap}, "input_buf");
+        emitAllocationCheck(buf0, "out of memory\n");
 
         llvm::BasicBlock* preBB   = builder->GetInsertBlock();
         llvm::BasicBlock* headBB  = llvm::BasicBlock::Create(
-            context, "input_read", mainFunc);
+            context, "input_read", currentFunction);
         llvm::BasicBlock* checkBB = llvm::BasicBlock::Create(
-            context, "input_check", mainFunc);
+            context, "input_check", currentFunction);
         llvm::BasicBlock* growBB  = llvm::BasicBlock::Create(
-            context, "input_grow", mainFunc);
+            context, "input_grow", currentFunction);
         llvm::BasicBlock* storeBB = llvm::BasicBlock::Create(
-            context, "input_store", mainFunc);
+            context, "input_store", currentFunction);
         llvm::BasicBlock* doneBB  = llvm::BasicBlock::Create(
-            context, "input_done", mainFunc);
+            context, "input_done", currentFunction);
         builder->CreateBr(headBB);
 
         builder->SetInsertPoint(headBB);
@@ -1086,15 +1795,17 @@ private:
         auto* newCap = builder->CreateMul(
             capPhi, llvm::ConstantInt::get(i64Ty, 2), "new_cap");
         auto* newBuf = builder->CreateCall(reallocFn, {bufPhi, newCap}, "input_realloc");
+        emitAllocationCheck(newBuf, "out of memory\n");
+        llvm::BasicBlock* growEndBB = builder->GetInsertBlock();
         builder->CreateBr(storeBB);
 
         builder->SetInsertPoint(storeBB);
         auto* storeBufPhi = builder->CreatePHI(getInt8PtrTy(), 2, "store_buf");
         auto* storeCapPhi = builder->CreatePHI(i64Ty, 2, "store_cap");
         storeBufPhi->addIncoming(bufPhi, checkBB);
-        storeBufPhi->addIncoming(newBuf, growBB);
+        storeBufPhi->addIncoming(newBuf, growEndBB);
         storeCapPhi->addIncoming(capPhi, checkBB);
-        storeCapPhi->addIncoming(newCap, growBB);
+        storeCapPhi->addIncoming(newCap, growEndBB);
 
         auto* slot = builder->CreateInBoundsGEP(
             llvm::Type::getInt8Ty(context), storeBufPhi, idxPhi, "input_slot");
@@ -1108,8 +1819,29 @@ private:
         capPhi->addIncoming(storeCapPhi, storeBB);
 
         builder->SetInsertPoint(doneBB);
+        auto* indexZero = llvm::ConstantInt::get(i64Ty, 0);
+        auto* hasPrevious = builder->CreateICmpSGT(idxPhi, indexZero,
+                                                   "has_previous");
+        auto* previousIndex = builder->CreateSelect(
+            hasPrevious,
+            builder->CreateSub(idxPhi, llvm::ConstantInt::get(i64Ty, 1)),
+            indexZero, "previous_index");
+        auto* previousChar = builder->CreateLoad(
+            llvm::Type::getInt8Ty(context),
+            builder->CreateInBoundsGEP(llvm::Type::getInt8Ty(context), bufPhi,
+                                       previousIndex, "previous_char_ptr"),
+            "previous_char");
+        auto* isCarriageReturn = builder->CreateICmpEQ(
+            previousChar,
+            llvm::ConstantInt::get(llvm::Type::getInt8Ty(context), '\r'),
+            "is_carriage_return");
+        auto* stripCarriageReturn =
+            builder->CreateAnd(hasPrevious, isCarriageReturn,
+                               "strip_carriage_return");
+        auto* finalIndex = builder->CreateSelect(
+            stripCarriageReturn, previousIndex, idxPhi, "input_final_index");
         auto* endSlot = builder->CreateInBoundsGEP(
-            llvm::Type::getInt8Ty(context), bufPhi, idxPhi, "input_end");
+            llvm::Type::getInt8Ty(context), bufPhi, finalIndex, "input_end");
         builder->CreateStore(
             llvm::ConstantInt::get(llvm::Type::getInt8Ty(context), 0), endSlot);
         return bufPhi;
@@ -1131,14 +1863,20 @@ private:
     }
 
     // Indexing a string yields a newly allocated one-byte string. The index is
-    // a byte offset into the UTF-8 buffer and is not bounds-checked.
+    // a byte offset into the UTF-8 buffer.
     llvm::Value* compileStringIndex(llvm::Value* str, const ASTNode* indexNode) {
-        auto* index = compileExpr(indexNode);
-        if (!index) return nullptr;
+        ExprResult indexResult = compileExpr(indexNode);
+        if (!indexResult.value) return nullptr;
+        auto* index = indexResult.value;
         if (!index->getType()->isIntegerTy()) {
             error("string index must be an integer");
             return nullptr;
         }
+        TypeInfo indexType = indexResult.type;
+        auto* length = builder->CreateCall(
+            module->getFunction("strlen"), {str}, "str_len");
+        index = emitBoundsCheckedIndex(index, length, !indexType.isUnsigned,
+                                       "string");
 
         auto* i8Ty = llvm::Type::getInt8Ty(context);
         auto* charPtr = builder->CreateInBoundsGEP(i8Ty, str, index,
@@ -1210,12 +1948,19 @@ private:
                 error("cannot index a non-array value");
                 return nullptr;
             }
-            auto index = compileExpr(ix->index.get());
-            if (!index) return nullptr;
+            ExprResult indexResult = compileExpr(ix->index.get());
+            if (!indexResult.value) return nullptr;
+            auto* index = indexResult.value;
             if (!index->getType()->isIntegerTy()) {
                 error("array index must be an integer");
                 return nullptr;
             }
+            TypeInfo indexType = indexResult.type;
+            index = emitBoundsCheckedIndex(
+                index,
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(context),
+                                       baseTy.count),
+                !indexType.isUnsigned, "array");
             outTy = *baseTy.elem;
             return builder->CreateInBoundsGEP(
                 llvmTypeFor(baseTy), basePtr,
@@ -1230,9 +1975,10 @@ private:
                               std::vector<llvm::Value*>& values,
                               std::vector<TypeInfo>& types) {
         for (auto& element : lit->elements) {
-            auto* value = compileExpr(element.get());
-            if (!value) return false;
-            TypeInfo type = lastExprType;
+            ExprResult elementResult = compileExpr(element.get());
+            if (!elementResult.value) return false;
+            auto* value = elementResult.value;
+            TypeInfo type = elementResult.type;
             if (type.kind == TypeInfo::Void || type.kind == TypeInfo::Array) {
                 error("invalid element in the initializer of " + where);
                 return false;
@@ -1256,6 +2002,17 @@ private:
         for (size_t i = 1; i < values.size(); ++i) {
             TypeInfo rightType = types[i];
             llvm::Value* rightValue = values[i];
+            if (result.kind == TypeInfo::Int &&
+                rightType.kind == TypeInfo::Int &&
+                result.isUnsigned != rightType.isUnsigned) {
+                const std::string& signedName =
+                    result.isUnsigned ? rightType.name() : result.name();
+                const std::string& unsignedName =
+                    result.isUnsigned ? result.name() : rightType.name();
+                error(where + ": cannot mix signed '" + signedName +
+                      "' with unsigned '" + unsignedName + "' in an array literal");
+                return TypeInfo{};
+            }
             TypeInfo merged;
             std::string mergeError;
             if (!mergeNumericTypes(result, rightType, representative, rightValue,
@@ -1352,31 +2109,40 @@ private:
             return builder->CreateLoad(llvmTypeFor(expected), alloca, var->name);
         }
 
-        auto* value = compileExpr(node);
-        if (!value) return nullptr;
-        if (lastExprType != expected) {
+        ExprResult result = compileExpr(node);
+        if (!result.value) return nullptr;
+        if (result.type != expected) {
             error(where + " requires an array of the exact expected type; "
                   "the value does not match");
             return nullptr;
         }
-        return value;
+        return result.value;
     }
 
-    llvm::Value* compileExpr(const ASTNode* node) {
+    ExprResult compileExpr(const ASTNode* node) {
         TypeInfo type;
-        auto* value = compileExprTyped(node, type);
-        lastExprType = value ? type : TypeInfo{};
-        return value;
+        bool fresh = false;
+        auto* value = compileExprTyped(node, type, fresh);
+        if (!value || type.kind != TypeInfo::Str) fresh = false;
+        return {value, value ? type : TypeInfo{}, fresh};
     }
 
-    llvm::Value* compileExprTyped(const ASTNode* node, TypeInfo& outType) {
+    llvm::Value* compileExprTyped(const ASTNode* node, TypeInfo& outType,
+                                  bool& outFresh) {
+        ScopedLocation guard(*this, node);
+        outFresh = false;
         switch (node->type) {
             case NodeType::Number: {
                 auto* num = static_cast<const Number*>(node);
+                bool negative = !num->value.empty() && num->value[0] == '-';
+                std::string digits = negative ? num->value.substr(1) : num->value;
                 if (num->value.find('.') != std::string::npos) {
                     double number = 0.0;
                     try {
-                        number = std::stod(num->value);
+                        size_t consumed = 0;
+                        number = std::stod(num->value, &consumed);
+                        if (consumed != num->value.size())
+                            throw std::invalid_argument("trailing characters");
                     } catch (...) {
                         error("invalid floating-point literal '" + num->value + "'");
                         return nullptr;
@@ -1386,13 +2152,31 @@ private:
                         llvm::Type::getDoubleTy(context), number);
                 }
                 uint64_t value = 0;
-                for (char c : num->value) {
+                for (char c : digits) {
                     unsigned digit = static_cast<unsigned>(c - '0');
                     if (value > (UINT64_MAX - digit) / 10) {
                         error("integer literal '" + num->value + "' is too large");
                         return nullptr;
                     }
                     value = value * 10 + digit;
+                }
+                if (negative) {
+                    if (value <= static_cast<uint64_t>(INT32_MAX) + 1ull) {
+                        llvm::APInt wide(32, value);
+                        outType = TypeInfo::intType(32, false);
+                        return llvm::ConstantInt::get(
+                            llvm::Type::getInt32Ty(context), -wide);
+                    }
+                    if (value <= (static_cast<uint64_t>(INT64_MAX) + 1ull)) {
+                        llvm::APInt wide(64, value);
+                        outType = TypeInfo::intType(64, false);
+                        return llvm::ConstantInt::get(
+                            llvm::Type::getInt64Ty(context), -wide);
+                    }
+                    llvm::APInt wide(64, value);
+                    outType = TypeInfo::intType(64, true);
+                    return llvm::ConstantInt::get(
+                        llvm::Type::getInt64Ty(context), -wide);
                 }
                 if (value <= static_cast<uint64_t>(INT32_MAX)) {
                     outType = TypeInfo::intType(32, false);
@@ -1454,11 +2238,13 @@ private:
                     }
                 }
 
-                auto* base = compileExpr(ix->base.get());
-                if (!base) return nullptr;
-                TypeInfo baseType = lastExprType;
+                ExprResult baseResult = compileExpr(ix->base.get());
+                if (!baseResult.value) return nullptr;
+                auto* base = baseResult.value;
+                TypeInfo baseType = baseResult.type;
                 if (baseType.kind == TypeInfo::Str) {
                     outType = TypeInfo::strType();
+                    outFresh = true;
                     return compileStringIndex(base, ix->index.get());
                 }
                 if (baseType.kind != TypeInfo::Array || !baseType.elem) {
@@ -1466,15 +2252,22 @@ private:
                     return nullptr;
                 }
 
-                auto* index = compileExpr(ix->index.get());
-                if (!index) return nullptr;
+                ExprResult indexResult = compileExpr(ix->index.get());
+                if (!indexResult.value) return nullptr;
+                auto* index = indexResult.value;
                 if (!index->getType()->isIntegerTy()) {
                     error("array index must be an integer");
                     return nullptr;
                 }
+                TypeInfo indexType = indexResult.type;
+                index = emitBoundsCheckedIndex(
+                    index,
+                    llvm::ConstantInt::get(llvm::Type::getInt64Ty(context),
+                                           baseType.count),
+                    !indexType.isUnsigned, "array");
 
                 auto* arrTy = llvm::cast<llvm::ArrayType>(llvmTypeFor(baseType));
-                auto* tmp = builder->CreateAlloca(arrTy, nullptr, "array_value");
+                auto* tmp = createEntryAlloca(arrTy, "array_value");
                 builder->CreateStore(base, tmp);
                 auto* ptr = builder->CreateInBoundsGEP(
                     arrTy, tmp,
@@ -1490,23 +2283,12 @@ private:
                 return nullptr;
             case NodeType::UnaryOp: {
                 auto* unary = static_cast<const UnaryOp*>(node);
-                auto* operand = compileExpr(unary->operand.get());
-                if (!operand) return nullptr;
-                TypeInfo operandType = lastExprType;
+                ExprResult operandResult = compileExpr(unary->operand.get());
+                if (!operandResult.value) return nullptr;
+                auto* operand = operandResult.value;
+                TypeInfo operandType = operandResult.type;
                 if (unary->op == "-") {
                     if (operandType.kind == TypeInfo::Int) {
-                        if (operandType.isUnsigned) {
-                            if (auto* constant =
-                                    llvm::dyn_cast<llvm::ConstantInt>(operand)) {
-                                llvm::APInt value = constant->getValue();
-                                if (value == llvm::APInt::getSignedMinValue(
-                                                 value.getBitWidth())) {
-                                    outType = TypeInfo::intType(
-                                        operandType.bits, false);
-                                    return constant;
-                                }
-                            }
-                        }
                         outType = operandType;
                         return builder->CreateNeg(operand, "negtmp");
                     }
@@ -1525,24 +2307,26 @@ private:
                 std::string op = binary->op;
 
                 if (op == "&&" || op == "||") {
-                    auto* left = compileExpr(binary->left.get());
-                    if (!left) return nullptr;
+                    ExprResult leftResult = compileExpr(binary->left.get());
+                    if (!leftResult.value) return nullptr;
+                    auto* left = leftResult.value;
                     auto* leftBool = toBool(left);
                     if (!leftBool) return nullptr;
                     llvm::BasicBlock* leftEndBB = builder->GetInsertBlock();
 
                     llvm::BasicBlock* rhsBB = llvm::BasicBlock::Create(
-                        context, "logic_rhs", mainFunc);
+                        context, "logic_rhs", currentFunction);
                     llvm::BasicBlock* endBB = llvm::BasicBlock::Create(
-                        context, "logic_end", mainFunc);
+                        context, "logic_end", currentFunction);
                     if (op == "&&")
                         builder->CreateCondBr(leftBool, rhsBB, endBB);
                     else
                         builder->CreateCondBr(leftBool, endBB, rhsBB);
 
                     builder->SetInsertPoint(rhsBB);
-                    auto* right = compileExpr(binary->right.get());
-                    if (!right) return nullptr;
+                    ExprResult rightResult = compileExpr(binary->right.get());
+                    if (!rightResult.value) return nullptr;
+                    auto* right = rightResult.value;
                     auto* rightBool = toBool(right);
                     if (!rightBool) return nullptr;
                     auto* rightValue = builder->CreateZExt(
@@ -1564,11 +2348,14 @@ private:
                     return phi;
                 }
 
-                auto* left = compileExpr(binary->left.get());
-                TypeInfo leftType = lastExprType;
-                auto* right = compileExpr(binary->right.get());
-                TypeInfo rightType = lastExprType;
-                if (!left || !right) return nullptr;
+                ExprResult leftResult = compileExpr(binary->left.get());
+                if (!leftResult.value) return nullptr;
+                ExprResult rightResult = compileExpr(binary->right.get());
+                if (!rightResult.value) return nullptr;
+                auto* left = leftResult.value;
+                auto* right = rightResult.value;
+                TypeInfo leftType = leftResult.type;
+                TypeInfo rightType = rightResult.type;
 
                 if (leftType.kind == TypeInfo::Array ||
                     rightType.kind == TypeInfo::Array) {
@@ -1611,8 +2398,10 @@ private:
                     }
                     left = convertTyped(left, leftType, commonType, false,
                                         "comparison");
+                    if (!left) return nullptr;
                     right = convertTyped(right, rightType, commonType, false,
                                          "comparison");
+                    if (!right) return nullptr;
 
                     llvm::Value* cmp = nullptr;
                     if (commonType.kind == TypeInfo::Int) {
@@ -1645,7 +2434,7 @@ private:
                         else if (op == "==")
                             cmp = builder->CreateFCmpOEQ(left, right, "fcmpeq");
                         else if (op == "!=")
-                            cmp = builder->CreateFCmpONE(left, right, "fcmpne");
+                            cmp = builder->CreateFCmpUNE(left, right, "fcmpne");
                         else if (op == ">=")
                             cmp = builder->CreateFCmpOGE(left, right, "fcmpge");
                         else if (op == "<=")
@@ -1661,6 +2450,15 @@ private:
                     if (op == "+" && leftType.kind == TypeInfo::Str &&
                         rightType.kind == TypeInfo::Str) {
                         outType = TypeInfo::strType();
+                        std::string leftText;
+                        std::string rightText;
+                        if (getConstantString(left, leftText) &&
+                            getConstantString(right, rightText)) {
+                            outFresh = false;
+                            return builder->CreateGlobalString(
+                                leftText + rightText, "str_const");
+                        }
+                        outFresh = true;
                         return concatStrings(left, right);
                     }
                     error("operator '" + op + "' cannot be applied to a string");
@@ -1676,8 +2474,10 @@ private:
                 }
                 left = convertTyped(left, leftType, commonType, false,
                                     "arithmetic");
+                if (!left) return nullptr;
                 right = convertTyped(right, rightType, commonType, false,
                                      "arithmetic");
+                if (!right) return nullptr;
                 outType = commonType;
 
                 if (commonType.kind == TypeInfo::Int) {
@@ -1685,9 +2485,7 @@ private:
                     if (op == "-") return builder->CreateSub(left, right, "subtmp");
                     if (op == "*") return builder->CreateMul(left, right, "multmp");
                     if (op == "/")
-                        return commonType.isUnsigned
-                            ? builder->CreateUDiv(left, right, "divtmp")
-                            : builder->CreateSDiv(left, right, "divtmp");
+                        return emitCheckedDivision(left, right, commonType);
                 } else if (commonType.kind == TypeInfo::Float) {
                     if (op == "+") return builder->CreateFAdd(left, right, "faddtmp");
                     if (op == "-") return builder->CreateFSub(left, right, "fsubtmp");
@@ -1700,6 +2498,7 @@ private:
                 auto* call = static_cast<const Call*>(node);
                 if (call->name == "input") {
                     outType = TypeInfo::strType();
+                    outFresh = true;
                     return compileInput(call);
                 }
                 if (call->name == "str") {
@@ -1707,10 +2506,12 @@ private:
                         error("str() expects one argument");
                         return nullptr;
                     }
-                    auto* arg = compileExpr(call->args[0].get());
-                    if (!arg) return nullptr;
-                    TypeInfo argType = lastExprType;
+                    ExprResult argument = compileExpr(call->args[0].get());
+                    if (!argument.value) return nullptr;
+                    auto* arg = argument.value;
+                    TypeInfo argType = argument.type;
                     outType = TypeInfo::strType();
+                    outFresh = argType.kind != TypeInfo::Str;
                     return compileStr(arg, argType);
                 }
                 if (call->name == "int") {
@@ -1757,9 +2558,10 @@ private:
                         value = compileArrayValue(call->args[i].get(),
                                                   paramType, where);
                     } else {
-                        value = compileExpr(call->args[i].get());
+                        ExprResult argument = compileExpr(call->args[i].get());
+                        value = argument.value;
                         if (value) {
-                            TypeInfo argType = lastExprType;
+                            TypeInfo argType = argument.type;
                             if (argType.kind == TypeInfo::Array) {
                                 error(where + " is an array, but the parameter is "
                                       "not an array");
@@ -1776,6 +2578,7 @@ private:
                     args.push_back(value);
                 }
                 outType = returnType;
+                outFresh = false;
                 if (returnType.kind == TypeInfo::Void)
                     return builder->CreateCall(fn, args);
                 return builder->CreateCall(fn, args, "calltmp");
@@ -1801,12 +2604,26 @@ private:
                 }
             }
         } else if (type.kind == TypeInfo::Float) {
-            format = "%f";
+            if (type.bits == 128) {
+                declareQuadMathFunctions();
+                llvm::Type* bufferType = llvm::ArrayType::get(
+                    llvm::Type::getInt8Ty(context), 5120);
+                auto* buffer = createEntryAlloca(bufferType, "f128_buf");
+                auto* bufferPtr =
+                    builder->CreatePointerCast(buffer, getInt8PtrTy());
+                builder->CreateCall(module->getFunction("quadmath_snprintf"), {
+                    bufferPtr,
+                    llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 5120),
+                    getFormatString("%Qf"),
+                    value
+                });
+                value = bufferPtr;
+                format = "%s";
+            } else {
+                format = "%f";
+            }
             if (type.bits == 16 || type.bits == 32)
                 value = builder->CreateFPExt(
-                    value, llvm::Type::getDoubleTy(context));
-            else if (type.bits == 128)
-                value = builder->CreateFPTrunc(
                     value, llvm::Type::getDoubleTy(context));
         } else if (type.kind == TypeInfo::Str) {
             format = "%s";
@@ -1818,12 +2635,13 @@ private:
             return;
         }
 
-        auto* formatString = builder->CreateGlobalString(format, "printf_fmt");
+        auto* formatString = getFormatString(format);
         builder->CreateCall(module->getFunction("printf"),
                             {formatString, value});
     }
 
     void compileStmt(const ASTNode* stmt) {
+        ScopedLocation guard(*this, stmt);
         switch (stmt->type) {
             case NodeType::FunctionDecl:
                 break;
@@ -1835,25 +2653,29 @@ private:
                     break;
                 }
 
+                bool emitted = false;
                 if (currentReturnInfo.kind == TypeInfo::Void) {
                     if (rs->value) {
                         error("'return' with a value inside a void function");
+                    } else {
+                        builder->CreateRetVoid();
+                        emitted = true;
                     }
-                    builder->CreateRetVoid();
                 } else {
                     llvm::Value* value = nullptr;
                     if (!rs->value) {
                         error("'return' without a value inside a non-void function");
                     } else {
                         std::string where = "return value of function '" +
-                                            mainFunc->getName().str() + "'";
+                                            currentFunction->getName().str() + "'";
                         if (currentReturnInfo.kind == TypeInfo::Array) {
                             value = compileArrayValue(rs->value.get(),
                                                       currentReturnInfo, where);
                         } else {
-                            value = compileExpr(rs->value.get());
+                            ExprResult expression = compileExpr(rs->value.get());
+                            value = expression.value;
                             if (value) {
-                                TypeInfo valueType = lastExprType;
+                                TypeInfo valueType = expression.type;
                                 if (valueType.kind == TypeInfo::Void) {
                                     error("cannot return a void value");
                                     value = nullptr;
@@ -1870,15 +2692,14 @@ private:
                             }
                         }
                     }
-                    if (!value) {
-                        addDefaultReturn(currentReturnType);
-                    } else {
+                    if (value) {
                         builder->CreateRet(value);
+                        emitted = true;
                     }
                 }
-                {
+                if (emitted) {
                     llvm::BasicBlock* dummy = llvm::BasicBlock::Create(
-                        context, "after_ret", mainFunc);
+                        context, "after_ret", currentFunction);
                     builder->SetInsertPoint(dummy);
                 }
                 break;
@@ -1888,16 +2709,19 @@ private:
                 auto* vd = static_cast<const VarDecl*>(stmt);
                 TypeInfo declared;
                 bool hasDeclared = !vd->type.empty();
+                bool declarationFailed = false;
                 if (hasDeclared) {
                     std::string parseError;
                     if (!parseTypeInfo(vd->type, declared, parseError)) {
                         error(parseError);
                         hasDeclared = false;
+                        declarationFailed = true;
                     }
                 }
 
                 llvm::Value* initVal = nullptr;
                 bool initFailed = false;
+                bool initFresh = false;
 
                 if (vd->init && vd->init->type == NodeType::ArrayLiteral) {
                     auto* lit = static_cast<const ArrayLiteral*>(vd->init.get());
@@ -1955,11 +2779,13 @@ private:
                             "initializer of array '" + vd->name + "'");
                         if (!initVal) initFailed = true;
                     } else {
-                        initVal = compileExpr(vd->init.get());
+                        ExprResult initializer = compileExpr(vd->init.get());
+                        initVal = initializer.value;
+                        initFresh = initializer.fresh;
                         if (!initVal) {
                             initFailed = true;
                         } else {
-                            TypeInfo initType = lastExprType;
+                            TypeInfo initType = initializer.type;
                             if (initType.kind == TypeInfo::Void) {
                                 error("variable '" + vd->name +
                                       "' cannot be initialized with a void value");
@@ -1984,6 +2810,7 @@ private:
                                 initVal = convertTyped(
                                     initVal, initType, declared, false,
                                     "initializer of variable '" + vd->name + "'");
+                                if (!initVal) initFailed = true;
                             }
                         }
                     }
@@ -1995,18 +2822,55 @@ private:
                 }
                 if (declared.kind == TypeInfo::Void) {
                     error("variable '" + vd->name + "' cannot be of type void");
-                    declared = TypeInfo::intType(32, false);
+                    declarationFailed = true;
                 }
+                if (initFailed || declarationFailed) break;
 
                 llvm::Type* ty = llvmTypeFor(declared);
-                auto* alloca = builder->CreateAlloca(ty, nullptr, vd->name);
-                declareVar(vd->name, alloca, declared);
+                llvm::Value* storage = nullptr;
+                if (inMain && scopes.size() == 1) {
+                    storage = new llvm::GlobalVariable(
+                        *module, ty, false, llvm::GlobalValue::InternalLinkage,
+                        getDefaultConstant(declared),
+                        "__vn_g_" + vd->name);
+                } else {
+                    storage = createEntryAlloca(ty, vd->name);
+                }
+                if (!declareVar(vd->name, storage, declared)) break;
+                if (declared.kind == TypeInfo::Str &&
+                    appendSafeVars.count(vd->name)) {
+                    auto prepared = preparedAppendState.find(vd->name);
+                    if (prepared != preparedAppendState.end()) {
+                        llvm::Value* ownedFlag = prepared->second.first;
+                        llvm::Value* capacity = prepared->second.second;
+                        auto* previous = builder->CreateLoad(
+                            getInt8PtrTy(), storage, "previous_string");
+                        auto* previousOwned = builder->CreateLoad(
+                            llvm::Type::getInt1Ty(context), ownedFlag,
+                            "previous_owned");
+                        emitFreeIfOwned(previous, previousOwned);
+                        builder->CreateStore(
+                            llvm::ConstantInt::getFalse(context), ownedFlag);
+                        builder->CreateStore(
+                            llvm::ConstantInt::get(
+                                llvm::Type::getInt64Ty(context), 0),
+                            capacity);
+                        attachAppendState(vd->name, ownedFlag, capacity);
+                    }
+                }
 
                 if (initVal) {
                     if (initVal->getType() == ty)
-                        builder->CreateStore(initVal, alloca);
+                        builder->CreateStore(initVal, storage);
                 } else if (!initFailed) {
-                    storeDefaultValue(alloca, ty);
+                    storeDefaultValue(storage, declared);
+                }
+                if (declared.kind == TypeInfo::Str && initFresh) {
+                    const Symbol* symbol = lookupSymbol(vd->name);
+                    if (symbol && symbol->ownedFlag)
+                        builder->CreateStore(
+                            llvm::ConstantInt::getTrue(context),
+                            symbol->ownedFlag);
                 }
                 break;
             }
@@ -2018,14 +2882,15 @@ private:
                     break;
                 }
                 if (!cd->init) break;
-                auto* val = compileExpr(cd->init.get());
+                ExprResult constantValue = compileExpr(cd->init.get());
+                auto* val = constantValue.value;
                 if (!val) break;
                 if (!llvm::isa<llvm::Constant>(val)) {
                     error("initializer for constant '" + cd->name +
                           "' is not a constant expression");
                     break;
                 }
-                TypeInfo valueType = lastExprType;
+                TypeInfo valueType = constantValue.type;
                 if (valueType.kind == TypeInfo::Void ||
                     valueType.kind == TypeInfo::Array) {
                     error("constant '" + cd->name +
@@ -2046,6 +2911,7 @@ private:
                         break;
                     }
                     c = convertConstantTyped(c, valueType, declared, cd->name);
+                    if (!c) break;
                     valueType = declared;
                 }
                 declareConst(cd->name, c, valueType);
@@ -2082,9 +2948,39 @@ private:
                     break;
                 }
 
-                auto* val = compileExpr(as->value.get());
+                if (!as->target && targetType.kind == TypeInfo::Str &&
+                    appendSafeVars.count(name) &&
+                    as->value->type == NodeType::BinaryOp) {
+                    auto* binary =
+                        static_cast<const BinaryOp*>(as->value.get());
+                    if (binary->op == "+" &&
+                        binary->left->type == NodeType::Variable &&
+                        static_cast<const Variable*>(binary->left.get())->name ==
+                            name &&
+                        !containsVariable(binary->right.get(), name)) {
+                        const Symbol* symbol = lookupSymbol(name);
+                        if (symbol && symbol->ownedFlag) {
+                            ExprResult suffixResult =
+                                compileExpr(binary->right.get());
+                            if (!suffixResult.value) break;
+                            if (suffixResult.type.kind != TypeInfo::Str) {
+                                error("operator '+' cannot be applied to a "
+                                      "string and a non-string value");
+                                break;
+                            }
+                            emitSelfAppend(targetPtr, suffixResult.value,
+                                           symbol->ownedFlag,
+                                           symbol->stringCapacity);
+                            break;
+                        }
+                    }
+                }
+
+                ExprResult assigned = compileExpr(as->value.get());
+                auto* val = assigned.value;
                 if (val) {
-                    TypeInfo valueType = lastExprType;
+                    TypeInfo valueType = assigned.type;
+                    bool valueFresh = assigned.fresh;
                     if (valueType.kind == TypeInfo::Void) {
                         error("cannot assign a void value to '" + name + "'");
                         break;
@@ -2096,7 +2992,46 @@ private:
                     }
                     val = convertTyped(val, valueType, targetType, false,
                                        "assignment to '" + name + "'");
+                    if (!val) break;
+                    const Symbol* symbol = lookupSymbol(name);
+                    bool trackedString = !as->target &&
+                                         targetType.kind == TypeInfo::Str &&
+                                         symbol && symbol->ownedFlag;
+                    if (trackedString) {
+                        auto* previous = builder->CreateLoad(
+                            getInt8PtrTy(), targetPtr, "previous_string");
+                        auto* previousOwned = builder->CreateLoad(
+                            llvm::Type::getInt1Ty(context),
+                            symbol->ownedFlag, "previous_owned");
+                        auto* same = builder->CreateICmpEQ(
+                            previous, val, "assign_same_pointer");
+                        llvm::BasicBlock* sameBB = llvm::BasicBlock::Create(
+                            context, "assign_same", currentFunction);
+                        llvm::BasicBlock* differentBB = llvm::BasicBlock::Create(
+                            context, "assign_different", currentFunction);
+                        llvm::BasicBlock* continueBB = llvm::BasicBlock::Create(
+                            context, "assign_continue", currentFunction);
+                        builder->CreateCondBr(same, sameBB, differentBB);
+                        builder->SetInsertPoint(differentBB);
+                        emitFreeIfOwned(previous, previousOwned);
+                        builder->CreateStore(
+                            llvm::ConstantInt::getFalse(context),
+                            symbol->ownedFlag);
+                        builder->CreateStore(
+                            llvm::ConstantInt::get(
+                                llvm::Type::getInt64Ty(context), 0),
+                            symbol->stringCapacity);
+                        builder->CreateBr(continueBB);
+                        builder->SetInsertPoint(sameBB);
+                        builder->CreateBr(continueBB);
+                        builder->SetInsertPoint(continueBB);
+                    }
                     builder->CreateStore(val, targetPtr);
+                    if (trackedString && valueFresh) {
+                        builder->CreateStore(
+                            llvm::ConstantInt::getTrue(context),
+                            symbol->ownedFlag);
+                    }
                 }
                 break;
             }
@@ -2105,36 +3040,34 @@ private:
                 auto* ps = static_cast<const PrintStmt*>(stmt);
                 size_t n = ps->args.size();
                 for (size_t i = 0; i < n; ++i) {
-                    auto* val = compileExpr(ps->args[i].get());
-                    if (!val) continue;
-                    TypeInfo type = lastExprType;
-                    emitPrintValue(val, type);
+                    ExprResult argument = compileExpr(ps->args[i].get());
+                    if (!argument.value) continue;
+                    emitPrintValue(argument.value, argument.type);
                     if (i != n - 1) {
-                        auto* space = builder->CreateGlobalString(" ", "space");
                         builder->CreateCall(module->getFunction("printf"),
-                                            {space});
+                                            {getFormatString(" ")});
                     }
                 }
-                auto* newline = builder->CreateGlobalString("\n", "newline");
-                builder->CreateCall(module->getFunction("printf"), {newline});
+                builder->CreateCall(module->getFunction("printf"),
+                                    {getFormatString("\n")});
                 break;
             }
 
             case NodeType::IfStmt: {
                 auto* ifs = static_cast<const IfStmt*>(stmt);
-                auto* condVal = compileExpr(ifs->condition.get());
-                if (!condVal) break;
-                llvm::Value* condBool = toBool(condVal);
+                ExprResult condition = compileExpr(ifs->condition.get());
+                if (!condition.value) break;
+                llvm::Value* condBool = toBool(condition.value);
                 if (!condBool) break;
 
                 llvm::BasicBlock* thenBB = llvm::BasicBlock::Create(
-                    context, "if_then", mainFunc);
+                    context, "if_then", currentFunction);
                 llvm::BasicBlock* endBB = llvm::BasicBlock::Create(
-                    context, "if_end", mainFunc);
+                    context, "if_end", currentFunction);
                 llvm::BasicBlock* elseBB = nullptr;
 
                 if (ifs->elseBlock) {
-                    elseBB = llvm::BasicBlock::Create(context, "if_else", mainFunc);
+                    elseBB = llvm::BasicBlock::Create(context, "if_else", currentFunction);
                     builder->CreateCondBr(condBool, thenBB, elseBB);
                 } else {
                     builder->CreateCondBr(condBool, thenBB, endBB);
@@ -2163,27 +3096,31 @@ private:
             case NodeType::WhileStmt: {
                 auto* ws = static_cast<const WhileStmt*>(stmt);
                 llvm::BasicBlock* condBB = llvm::BasicBlock::Create(
-                    context, "while_cond", mainFunc);
+                    context, "while_cond", currentFunction);
                 llvm::BasicBlock* bodyBB = llvm::BasicBlock::Create(
-                    context, "while_body", mainFunc);
+                    context, "while_body", currentFunction);
                 llvm::BasicBlock* endBB  = llvm::BasicBlock::Create(
-                    context, "while_end", mainFunc);
+                    context, "while_end", currentFunction);
 
                 loopStack.push_back({condBB, endBB});
                 builder->CreateBr(condBB);
 
                 builder->SetInsertPoint(condBB);
-                auto* condVal = compileExpr(ws->condition.get());
-                if (!condVal) {
+                ExprResult condition = compileExpr(ws->condition.get());
+                if (!condition.value) {
                     loopStack.pop_back();
                     break;
                 }
-                llvm::Value* condBool = toBool(condVal);
+                llvm::Value* condBool = toBool(condition.value);
                 if (!condBool) {
                     loopStack.pop_back();
                     break;
                 }
-                builder->CreateCondBr(condBool, bodyBB, endBB);
+                if (auto* constant = llvm::dyn_cast<llvm::ConstantInt>(condBool)) {
+                    builder->CreateBr(constant->isOne() ? bodyBB : endBB);
+                } else {
+                    builder->CreateCondBr(condBool, bodyBB, endBB);
+                }
 
                 builder->SetInsertPoint(bodyBB);
                 pushScope();
@@ -2204,7 +3141,7 @@ private:
                 }
                 builder->CreateBr(loopStack.back().second);
                 llvm::BasicBlock* dummy = llvm::BasicBlock::Create(
-                    context, "break_dummy", mainFunc);
+                    context, "break_dummy", currentFunction);
                 builder->SetInsertPoint(dummy);
                 break;
             }
@@ -2216,7 +3153,7 @@ private:
                 }
                 builder->CreateBr(loopStack.back().first);
                 llvm::BasicBlock* dummy = llvm::BasicBlock::Create(
-                    context, "continue_dummy", mainFunc);
+                    context, "continue_dummy", currentFunction);
                 builder->SetInsertPoint(dummy);
                 break;
             }

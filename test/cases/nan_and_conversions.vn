@@ -1,0 +1,13 @@
+var z : f64 = 0.0
+var n : f64 = z / z
+print(n == n, n != n)
+if n {
+    print("nan true")
+} else {
+    print("nan false")
+}
+print(uint(-1.5), int(-1.5))
+print(int("18446744073709551615", 64))
+print(int(" 42"), int("+7"), int("x"))
+var names : str[2]
+print("[", names[0], "]")

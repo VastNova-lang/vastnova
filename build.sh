@@ -26,7 +26,7 @@ esac
 echo "Building VastNova with LLVM $LLVM_VERSION..."
 
 g++ -std=c++17 src/main.cpp src/CodeGen.cpp -I include \
-    $("$LLVM_CONFIG" --cxxflags --ldflags --libs core) \
+    $("$LLVM_CONFIG" --cxxflags --ldflags --libs core native) \
     -fexceptions -o vastnova
 
 echo "Build successful!"

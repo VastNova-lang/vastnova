@@ -32,7 +32,7 @@ Any width from 1 to 65535 is accepted; there is no fixed list of integer types.
 | `f16` | 16-bit IEEE-754 float               | `1.5`, `-0.25` |
 | `f32` | 32-bit IEEE-754 float               | `1.5`, `-0.25` |
 | `f64` | 64-bit IEEE-754 float (default)     | `3.14`, `-0.001` |
-| `f128`| 128-bit IEEE-754 float              | `2.5`, `-1.0e10` |
+| `f128`| 128-bit IEEE-754 float              | `2.5`, `-10000000000.0` |
 | `str` | UTF-8 string (heap-allocated)       | `"Hello"` |
 
 Only `f16`, `f32`, `f64`, and `f128` are valid float types. `f9`, `f18`, and every other
@@ -42,7 +42,11 @@ All types are **static** but can be **inferred** when a value is given.
 
 A bare integer literal that fits in `i32` is `i32`; larger literals are `i64`, and
 literals above `i64` range are `u64`. An integer literal that does not fit in `u64`
-is a compile error. Literals containing a `.` are `f64`.
+is a compile error. Literals containing a `.` are `f64`. Exponent notation is not
+supported.
+
+Signed `i1` values have the two's-complement range `-1..0`. Use `u1` or `i32` when
+working with boolean-like 0/1 values.
 
 ```vastnova
 var a : i3 = 2
@@ -73,11 +77,15 @@ var d : str = "text"  // d is str
 var e : i64 = 5000000000
 ```
 
-Variables declared without an initializer are zero-initialized (`0` for numbers, `""` for strings, all-zero elements for arrays).
+Variables declared without an initializer are initialized to defaults: `0` for numbers,
+`""` for strings, and arrays whose elements are `0` or `""` according to the element type.
 
 ### Scope
 
 Every function body, `if`/`else` block, and `while` body is a scope. A variable declared inside a block is visible only inside that block. An inner scope may shadow an outer variable with the same name; declaring the same name twice in the same scope is a compile error.
+
+Top-level `let` and `var` declarations are visible inside functions as well. A function
+parameter or local declaration with the same name shadows the top-level declaration.
 
 ### Constants
 
@@ -90,6 +98,9 @@ let x = 10 + 2        // folded to 12 at compile time
 ```
 
 Assigning to a constant is a compile error. Since `true` and `false` are not keywords, they are provided as constants by `std/bool.vn`.
+
+String literals can be concatenated in constant expressions, so `let s = "a" + "b"`
+declares the constant string `"ab"`.
 
 ## 4. Arrays
 
@@ -131,7 +142,8 @@ var x = a[0]     // indexed read
 print(a[1])      // an index expression can appear anywhere an expression can
 ```
 
-The index must be an integer. Indices are **not** bounds-checked; an out-of-range index reads or writes memory outside the array.
+The index must be an integer. Indices are checked at runtime; an out-of-range read or
+write terminates the program with an error instead of accessing memory outside the array.
 
 ### Arrays in Functions
 
@@ -173,12 +185,14 @@ print(make_values()[1])                   // 2
 - Arrays cannot be used as constants (`let`).
 - An array cannot be used as a general whole value: `print(a)` and `a = [1, 2]` are errors. Read or write single elements instead. Arrays can be passed to and returned from functions, and a variable can be initialized from an array-returning call (see [Arrays in Functions](#arrays-in-functions)).
 - An array literal can appear as the initializer of a `var` declaration, as an argument to an array parameter, or as a function return value (see [Arrays in Functions](#arrays-in-functions)), and it cannot be empty.
+- Array types are limited to 65535 elements and 1 MB of storage; larger array types are compile errors.
 
 ## 5. Arithmetic Expressions
 
 Operators: `+` `-` `*` `/` with standard precedence (multiplication/division before addition/subtraction). Parentheses can override precedence.
 
 A unary minus (`-`) can be applied to a number, a variable, or any parenthesized expression. Its precedence is higher than any binary operator.
+The result keeps the operand's type, including when the operand is unsigned.
 
 ```vastnova
 var a = 10 + 5        // 15 (i32)
@@ -202,7 +216,8 @@ All arithmetic is **type-aware**:
 - Integer arithmetic **wraps modulo 2^N**. Signed values use two's complement:
   `3 + 1` in `i3` is `-4`, and `7 + 1` in `u3` is `0`. There are no overflow traps.
 - Integer division truncates toward zero for signed types and rounds down for unsigned
-  types. Division by zero is not checked.
+  types. Division by a constant zero is a compile error; other zero divisors and
+  `INT_MIN / -1` terminate the program at runtime with an error.
 - An integer combined with a float produces `f64`. Two floats produce the wider float
   type (`f16 + f32` → `f32`, `f32 + f64` → `f64`, `f64 + f128` → `f128`).
 - String `+` performs **concatenation** (only between strings).
@@ -272,7 +287,10 @@ Both `then` and `else` blocks **must** be enclosed in `{ }`, even for a single s
 
 `&&` and `||` **short-circuit**: the right operand is evaluated only when its value can affect the result.
 
-A condition may be an integer, a float, or a string; zero and the empty string are false, and any other value is true.
+A condition may be an integer, a float, or a string; zero and the empty string are false,
+and any other value is true. Floating-point NaN is true, `NaN != NaN` is true, and the
+ordered comparisons (`<`, `<=`, `>`, `>=`) involving NaN are false. String equality uses
+the C string comparison rules.
 
 ## 9. Loops: `while`
 
@@ -393,6 +411,7 @@ var y = greet("Alice")  // ERROR: cannot assign void
 - Parameter and return types must be explicit (return type may be omitted, meaning `void`).
 - Array parameter and return types must have a fixed length (for example `i32[5]`).
 - Function names must be unique; declaring `fn main` or duplicating a function name is an error.
+- Functions can only be declared at the top level; declaring `fn` inside a block is an error.
 - Functions may call each other before their definitions appear, so recursion works.
 
 ### Recursion
@@ -412,7 +431,7 @@ print("fib(10) =", fib(10))   // 55
 
 ### Escapes
 
-String literals support these escape sequences: `\n` (newline), `\t` (tab), `\r` (carriage return), `\0` (NUL), `\\` (backslash), `\"` (quote). Any other `\x` sequence is kept literally as backslash plus `x`.
+String literals support these escape sequences: `\n` (newline), `\t` (tab), `\r` (carriage return), `\\` (backslash), `\"` (quote). Any other `\x` sequence is kept literally as backslash plus `x`. NUL bytes are rejected because strings are NUL-terminated.
 
 ```vastnova
 print("line one\nline two")
@@ -431,7 +450,10 @@ print(a[0] + a[2])     // ac
 print("xyz"[2])        // z
 ```
 
-Indices are not bounds-checked. Because strings are UTF-8, non-ASCII characters occupy multiple bytes, so indexing works on bytes rather than whole characters. A string index is a value, not an assignable location: `a[0] = "x"` is an error; build a new string with concatenation instead.
+Indices are checked at runtime; an out-of-range index terminates the program with an
+error. Because strings are UTF-8, non-ASCII characters occupy multiple bytes, so indexing
+works on bytes rather than whole characters. A string index is a value, not an assignable
+location: `a[0] = "x"` is an error; build a new string with concatenation instead.
 
 ### Concatenation (`+`)
 Two strings can be concatenated with `+`. The result is a newly allocated string.
@@ -483,11 +505,14 @@ var quad = float(2.25, 128)     // f128
 
 - Integer conversions truncate/wrap to the target width; signed and unsigned
   reinterpretation uses the target type's bit pattern.
-- Float-to-integer conversion truncates toward zero.
+- Float-to-integer conversion truncates toward zero. Out-of-range values saturate to the
+  target type's minimum or maximum, and NaN converts to `0`.
 - Integer-to-float conversion rounds to the nearest representable value.
 - A string argument is parsed as a decimal number (`int`/`uint`) or a floating-point
   number (`float`). Integer parsing works at the requested width, including widths
-  above 64 bits.
+  above 64 bits. It skips leading ASCII whitespace, accepts an optional `+` or `-`,
+  reads the longest digit prefix, wraps modulo the target width, and returns `0` when no
+  digit is present. Float parsing uses the host `atof`/`strtoflt128` behavior.
 - Arrays cannot be converted.
 
 ### Implicit conversions
@@ -549,7 +574,7 @@ import "path/to/file.vn"
 
 Paths are resolved relative to the directory of the file containing the `import` statement. If the file is not found there, the compiler falls back to the current working directory. Absolute paths are used as-is.
 
-Duplicate imports are ignored – each file is loaded only once, and circular imports are safely handled.
+Duplicate imports are ignored – each file is loaded only once, and circular imports are safely handled. Files are deduplicated by their canonical absolute path, so different spellings such as `./lib.vn` and `sub/../lib.vn` refer to the same file. Imports can only appear at the top level.
 
 The standard library lives under `std/` in the project root and is imported by path:
 
@@ -632,19 +657,28 @@ print("max(-5, 2) =", max(-5, 2))
 
 ## 15. Errors and Limitations
 
+Lexer, parser, and code-generation diagnostics include the source file, line, and column.
+
 - Integer widths are limited to 65535 bits. Arithmetic wraps modulo 2^N; overflow is not detected.
 - There are no bitwise or shift operators, so very wide integers cannot be manipulated bit by bit.
 - Only `f16`, `f32`, `f64`, and `f128` are available; other float widths such as `f9` or `f80` are compile errors.
-- Arrays are fixed-length and one-dimensional; no resizing, no nested arrays, no bounds checking.
+- Arrays are fixed-length and one-dimensional; no resizing and no nested arrays. Index
+  operations are checked at runtime. Array types are limited to 65535 elements and 1 MB.
 - Arrays can be function parameters and return values, but only by value with fixed-length types. They cannot be constants, printed, or assigned as a whole.
 - No dictionaries, structs, or other composite types.
 - No `else if` shortcut – nest `if` inside `else`.
 - String comparison only supports `==` and `!=`; `>`, `<`, `>=`, `<=` on strings are compile errors.
-- Strings can be indexed to read one byte as a one-character string; indices are not bounds-checked, and individual characters cannot be assigned.
+- Strings can be indexed to read one byte as a one-character string; indices are checked at runtime, and individual characters cannot be assigned.
+- Strings are immutable heap values with automatic reuse/release for simple repeated
+  concatenations and uniquely owned variables. Strings copied into other variables or
+  escaping through function calls may remain allocated until the process exits.
 - `break` and `continue` can only appear inside loops.
 - Imported files are loaded at compile time; no dynamic imports.
+- `fn` and `import` declarations are only allowed at the top level.
 - All parameters must have explicit types; return type is written after `->`.
 - No overloading: function names must be unique.
+- Division by zero and signed division overflow are checked at compile time for constants
+  and at runtime otherwise.
 
 ## 16. Further Reading
 
@@ -654,10 +688,18 @@ For compiler internals, see the source code in the [`src/`](../src/) and [`inclu
 
 VastNova is built against LLVM 18 and uses the LLVM 18 C++ API. Building the
 compiler requires LLVM 18.x development headers, a `llvm-config-18` binary (or a
-`llvm-config` that reports LLVM 18.x), and `clang` 18 for compiling the generated
-LLVM IR.
+`llvm-config` that reports LLVM 18.x), and a C compiler for compiling the generated
+LLVM IR. Clang 18 is recommended. The driver uses `clang` when present, otherwise
+`clang-18` or `clang-17`; set `VASTNOVA_CC` to select a specific compiler.
 
 The build script checks the version reported by `llvm-config` and refuses to build
 with any other LLVM release. Set `LLVM_CONFIG` to point at a specific
-`llvm-config` executable. The generated IR uses LLVM 18 opaque pointers.
+`llvm-config` executable. The generated IR uses LLVM 18 opaque pointers and includes the
+host target triple and data layout. Programs that use `f128` output or parsing are linked
+with `-lquadmath` automatically.
 
+The driver's default output name is the input path without the `.vn` suffix, or
+`<input>.out` when the input has no `.vn` suffix. The default output is never allowed to
+overwrite the source file. With `--no-run`, an explicit output argument names the LLVM IR
+file; without one, IR is written next to the source with a `.ll` suffix. Normal
+compilation writes IR to a temporary file and removes it after the backend finishes.

@@ -12,6 +12,7 @@
 #include <fstream>
 #include <set>
 #include <filesystem>
+#include <algorithm>
 
 namespace vastnova {
 
@@ -21,7 +22,10 @@ struct Token {
     };
     Type type;
     std::string value;
-    Token(Type t, const std::string& v = "") : type(t), value(v) {}
+    int line = 1;
+    int column = 1;
+    Token(Type t, const std::string& v = "", int l = 1, int c = 1)
+        : type(t), value(v), line(l), column(c) {}
 };
 
 static inline bool isExpressionStart(const Token& t) {
@@ -42,13 +46,45 @@ static inline bool isTypeKeyword(const std::string& s) {
 
 class Tokenizer {
     std::string src;
-    size_t pos = 0;
+    std::string fileName;
+    std::vector<size_t> lineStarts;
+
+    void buildLineStarts() {
+        lineStarts.push_back(0);
+        for (size_t i = 0; i < src.size(); ++i) {
+            if (src[i] == '\n') lineStarts.push_back(i + 1);
+        }
+    }
+
+    std::pair<int, int> locate(size_t offset) const {
+        auto it = std::upper_bound(lineStarts.begin(), lineStarts.end(), offset);
+        size_t line = static_cast<size_t>(it - lineStarts.begin());
+        size_t start = lineStarts[line - 1];
+        return {static_cast<int>(line), static_cast<int>(offset - start + 1)};
+    }
+
+    [[noreturn]] void fail(size_t offset, const std::string& message) const {
+        auto [line, column] = locate(offset);
+        std::string location;
+        if (!fileName.empty()) location += fileName + ":";
+        location += std::to_string(line) + ":" + std::to_string(column) + ": ";
+        throw std::runtime_error(location + message);
+    }
+
 public:
-    Tokenizer(const std::string& s) : src(s) {}
+    Tokenizer(const std::string& s, const std::string& file = "")
+        : src(s), fileName(file) {
+        buildLineStarts();
+    }
     std::vector<Token> tokenize() {
         std::vector<Token> tokens;
+        auto add = [&](Token::Type type, std::string value, size_t start) {
+            auto [line, column] = locate(start);
+            tokens.emplace_back(type, value, line, column);
+        };
         size_t i = 0;
         bool inMultiLineComment = false;
+        size_t commentStart = 0;
 
         while (i < src.size()) {
             char c = src[i];
@@ -65,6 +101,7 @@ public:
 
             if (c == '!' && i + 1 < src.size() && src[i+1] == '#') {
                 inMultiLineComment = true;
+                commentStart = i;
                 i += 2;
                 continue;
             }
@@ -84,6 +121,7 @@ public:
             }
 
             if (std::isalpha(c) || c == '_') {
+                size_t start = i;
                 std::string ident;
                 while (i < src.size() && (std::isalnum(src[i]) || src[i] == '_')) {
                     ident += src[i++];
@@ -96,33 +134,47 @@ public:
                     ident == "str" || ident == "void" ||
                     ident == "input" || ident == "int" || ident == "uint" ||
                     ident == "float") {
-                    tokens.emplace_back(Token::Keyword, ident);
+                    add(Token::Keyword, ident, start);
                 } else {
-                    tokens.emplace_back(Token::Ident, ident);
+                    add(Token::Ident, ident, start);
                 }
                 continue;
             }
 
             if (std::isdigit(c) || (c == '.' && i + 1 < src.size() && std::isdigit(src[i+1]))) {
+                size_t start = i;
                 std::string num;
+                int dots = 0;
                 while (i < src.size() && (std::isdigit(src[i]) || src[i] == '.')) {
+                    if (src[i] == '.') ++dots;
                     num += src[i++];
                 }
-                tokens.emplace_back(Token::Number, num);
+                if (dots > 1)
+                    fail(start, "malformed numeric literal '" + num + "'");
+                add(Token::Number, num, start);
                 continue;
             }
 
             if (c == '"') {
+                size_t start = i;
                 std::string str;
+                bool closed = false;
                 i++;
-                while (i < src.size() && src[i] != '"') {
-                    if (src[i] == '\\' && i + 1 < src.size()) {
+                while (i < src.size()) {
+                    if (src[i] == '"') {
+                        closed = true;
+                        i++;
+                        break;
+                    }
+                    if (src[i] == '\\') {
+                        if (i + 1 >= src.size()) break;
                         char esc = src[i + 1];
                         switch (esc) {
                             case 'n':  str += '\n'; i += 2; break;
                             case 't':  str += '\t'; i += 2; break;
                             case 'r':  str += '\r'; i += 2; break;
-                            case '0':  str += '\0'; i += 2; break;
+                            case '0':
+                                fail(i, "NUL characters are not supported in string literals");
                             case '\\': str += '\\'; i += 2; break;
                             case '"':  str += '"';  i += 2; break;
                             default:
@@ -131,63 +183,84 @@ public:
                                 break;
                         }
                     } else {
+                        if (src[i] == '\0')
+                            fail(i, "NUL characters are not supported in string literals");
                         str += src[i++];
                     }
                 }
-                if (i < src.size()) i++;
-                tokens.emplace_back(Token::String, str);
+                if (!closed) fail(start, "unterminated string literal");
+                add(Token::String, str, start);
                 continue;
             }
 
             if (c == '-' && i + 1 < src.size() && src[i+1] == '>') {
-                tokens.emplace_back(Token::Symbol, "->");
+                add(Token::Symbol, "->", i);
                 i += 2;
                 continue;
             }
             if (c == '=' && i + 1 < src.size() && src[i+1] == '=') {
-                tokens.emplace_back(Token::Symbol, "==");
+                add(Token::Symbol, "==", i);
                 i += 2;
                 continue;
             }
             if (c == '!' && i + 1 < src.size() && src[i+1] == '=') {
-                tokens.emplace_back(Token::Symbol, "!=");
+                add(Token::Symbol, "!=", i);
                 i += 2;
                 continue;
             }
             if (c == '>' && i + 1 < src.size() && src[i+1] == '=') {
-                tokens.emplace_back(Token::Symbol, ">=");
+                add(Token::Symbol, ">=", i);
                 i += 2;
                 continue;
             }
             if (c == '<' && i + 1 < src.size() && src[i+1] == '=') {
-                tokens.emplace_back(Token::Symbol, "<=");
+                add(Token::Symbol, "<=", i);
                 i += 2;
                 continue;
             }
             if (c == '&' && i + 1 < src.size() && src[i+1] == '&') {
-                tokens.emplace_back(Token::Symbol, "&&");
+                add(Token::Symbol, "&&", i);
                 i += 2;
                 continue;
             }
             if (c == '|' && i + 1 < src.size() && src[i+1] == '|') {
-                tokens.emplace_back(Token::Symbol, "||");
+                add(Token::Symbol, "||", i);
                 i += 2;
                 continue;
             }
+            if (c == '<' && i + 1 < src.size() && src[i+1] == '<')
+                fail(i, "operator '<<' is not supported");
+            if (c == '>' && i + 1 < src.size() && src[i+1] == '>')
+                fail(i, "operator '>>' is not supported");
+            if (c == '*' && i + 1 < src.size() && src[i+1] == '*')
+                fail(i, "operator '**' is not supported");
+            if (c == '+' && i + 1 < src.size() && src[i+1] == '+')
+                fail(i, "operator '++' is not supported");
+            if (c == '-' && i + 1 < src.size() && src[i+1] == '-')
+                fail(i, "operator '--' is not supported");
+            if (c == '!' && !(i + 1 < src.size() && src[i+1] == '#'))
+                fail(i, "operator '!' is not supported; use '== 0'");
+            if (c == '%' || c == '^' || c == '~' || c == '&' || c == '|')
+                fail(i, std::string("operator '") + c + "' is not supported");
+            if (c == ';')
+                fail(i, "';' is not supported");
+            if (c == '?')
+                fail(i, "'?' is not supported");
 
             if (c == '+' || c == '-' || c == '*' || c == '/' || c == '(' || c == ')' ||
-                c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ';' ||
-                c == ',' || c == '.' || c == '<' || c == '>' || c == '=' || c == '?' ||
-                c == '~' || c == '%' || c == '^' || c == '&' || c == '|') {
-                tokens.emplace_back(Token::Symbol, std::string(1, c));
+                c == '{' || c == '}' || c == '[' || c == ']' || c == ':' ||
+                c == ',' || c == '.' || c == '<' || c == '>' || c == '=') {
+                add(Token::Symbol, std::string(1, c), i);
                 i++;
                 continue;
             }
 
-            throw std::runtime_error("Unexpected character: " + std::string(1, c));
+            fail(i, "Unexpected character: " + std::string(1, c));
         }
 
-        tokens.emplace_back(Token::Eof, "");
+        if (inMultiLineComment)
+            fail(commentStart, "unterminated block comment");
+        add(Token::Eof, "", src.size());
         return tokens;
     }
 };
@@ -195,11 +268,28 @@ public:
 class Parser {
     std::vector<Token> tokens;
     size_t idx = 0;
+    std::string sourceFile;
+    int nestingDepth = 0;
 
     Token current() const { return tokens[idx]; }
     void advance() { if (idx < tokens.size()) idx++; }
+    [[noreturn]] void failAt(const Token& t, const std::string& msg) const {
+        std::string location;
+        if (!sourceFile.empty()) location += sourceFile + ":";
+        location += std::to_string(t.line) + ":" + std::to_string(t.column) + ": ";
+        throw std::runtime_error(location + msg);
+    }
+    [[noreturn]] void fail(const std::string& msg) const {
+        failAt(current(), msg);
+    }
+    void locate(ASTNode* node, const Token& tok) const {
+        if (!node) return;
+        node->file = sourceFile;
+        node->line = tok.line;
+        node->column = tok.column;
+    }
     void expect(Token::Type type, const std::string& msg) {
-        if (current().type != type) throw std::runtime_error(msg);
+        if (current().type != type) fail(msg);
     }
     bool match(Token::Type type) {
         if (current().type == type) { advance(); return true; }
@@ -222,16 +312,16 @@ class Parser {
     std::unique_ptr<ASTNode> parseConversionCall(const std::string& name);
     std::string parseTypeName();
     std::unique_ptr<ASTNode> parseBinaryOp(int minPrec);
-    std::unique_ptr<ASTNode> parseCondition();
     std::unique_ptr<ASTNode> parseStatement();
     std::unique_ptr<Block> parseBlock();
 
 public:
-    Parser(const std::vector<Token>& t) : tokens(t) {}
+    Parser(const std::vector<Token>& t, const std::string& file = "")
+        : tokens(t), sourceFile(file) {}
     std::unique_ptr<Program> parseProgram();
 };
 
-int getPrecedence(const std::string& op) {
+inline int getPrecedence(const std::string& op) {
     if (op == "||") return 0;
     if (op == "&&") return 1;
     if (op == "==" || op == "!=" || op == ">" || op == "<" || op == ">=" || op == "<=") return 2;
@@ -240,100 +330,108 @@ int getPrecedence(const std::string& op) {
     return -1;
 }
 
-std::unique_ptr<ASTNode> Parser::parseArrayLiteral() {
+inline std::unique_ptr<ASTNode> Parser::parseArrayLiteral() {
+    Token start = current();
     auto lit = std::make_unique<ArrayLiteral>();
-    if (!matchSymbol("[")) throw std::runtime_error("Expected '['");
+    if (!matchSymbol("[")) fail("Expected '['");
+    locate(lit.get(), start);
     if (!matchSymbol("]")) {
         while (true) {
             lit->elements.push_back(parseExpression());
             if (matchSymbol(",")) continue;
             if (matchSymbol("]")) break;
-            throw std::runtime_error("Expected ',' or ']' in array literal");
+            fail("Expected ',' or ']' in array literal");
         }
     }
     return lit;
 }
 
-std::unique_ptr<ASTNode> Parser::parseIndexChain(std::unique_ptr<ASTNode> base) {
+inline std::unique_ptr<ASTNode> Parser::parseIndexChain(std::unique_ptr<ASTNode> base) {
     while (matchSymbol("[")) {
+        Token start = current();
         auto index = parseExpression();
-        if (!matchSymbol("]")) throw std::runtime_error("Expected ']' after index");
-        base = std::make_unique<IndexExpr>(std::move(base), std::move(index));
+        if (!matchSymbol("]")) fail("Expected ']' after index");
+        auto chain = std::make_unique<IndexExpr>(std::move(base), std::move(index));
+        locate(chain.get(), start);
+        base = std::move(chain);
     }
     return base;
 }
 
-std::unique_ptr<ASTNode> Parser::parsePostfix() {
+inline std::unique_ptr<ASTNode> Parser::parsePostfix() {
     auto expr = parsePrimary();
     if (current().type == Token::Symbol && current().value == "[")
         return parseIndexChain(std::move(expr));
     return expr;
 }
 
-std::string Parser::parseTypeName() {
-    if (current().type != Token::Keyword || !isTypeKeyword(current().value))
-        throw std::runtime_error("Expected type");
-    std::string typeName = current().value;
+inline std::string Parser::parseTypeName() {
+    Token start = current();
+    if (start.type != Token::Keyword || !isTypeKeyword(start.value))
+        failAt(start, "Expected type");
+    std::string typeName = start.value;
     advance();
     if (matchSymbol("[")) {
         if (typeName == "void")
-            throw std::runtime_error("Array element type cannot be void");
+            failAt(start, "Array element type cannot be void");
         if (current().type != Token::Number) {
-            throw std::runtime_error("Expected array length");
+            failAt(start, "Expected array length");
         }
         std::string len = current().value;
         for (char c : len) {
             if (!std::isdigit(c))
-                throw std::runtime_error("Array length must be a positive integer");
+                failAt(start, "Array length must be a positive integer");
         }
-        if (len == "0") throw std::runtime_error("Array length must be greater than zero");
+        if (len == "0") failAt(start, "Array length must be greater than zero");
         advance();
         if (!matchSymbol("]"))
-            throw std::runtime_error("Expected ']' after array length");
+            failAt(start, "Expected ']' after array length");
         if (current().type == Token::Symbol && current().value == "[")
-            throw std::runtime_error("Nested arrays are not supported");
+            failAt(start, "Nested arrays are not supported");
         typeName += "[" + len + "]";
     }
     TypeInfo info;
     std::string error;
-    if (!parseTypeInfo(typeName, info, error)) throw std::runtime_error(error);
+    if (!parseTypeInfo(typeName, info, error)) failAt(start, error);
     return info.name();
 }
 
-std::unique_ptr<ASTNode> Parser::parseConversionCall(const std::string& name) {
+inline std::unique_ptr<ASTNode> Parser::parseConversionCall(const std::string& name) {
+    Token start = current();
     advance();
-    if (!matchSymbol("(")) throw std::runtime_error("Expected '(' after " + name);
+    if (!matchSymbol("(")) fail("Expected '(' after " + name);
     auto call = std::make_unique<Call>(name);
+    locate(call.get(), start);
     if (matchSymbol(")")) {
-        throw std::runtime_error(name + " requires at least one argument");
+        fail(name + " requires at least one argument");
     }
     call->args.push_back(parseExpression());
     if (matchSymbol(",")) {
         if (name == "str")
-            throw std::runtime_error("str() takes exactly one argument");
+            fail("str() takes exactly one argument");
         if (current().type != Token::Number)
-            throw std::runtime_error("The width passed to " + name +
+            fail("The width passed to " + name +
                                      "() must be an integer literal");
         std::string widthText = current().value;
         unsigned long long width = 0;
         for (char c : widthText) {
             if (!std::isdigit(static_cast<unsigned char>(c)))
-                throw std::runtime_error("The width passed to " + name +
+                fail("The width passed to " + name +
                                          "() must be an integer literal");
             width = width * 10 + static_cast<unsigned>(c - '0');
             if (width > 1000000ull) width = 1000001ull;
         }
         if (name == "float") {
             if (width != 16 && width != 32 && width != 64 && width != 128)
-                throw std::runtime_error(
+                fail(
                     "float() width must be 16, 32, 64, or 128");
         } else {
             if (width == 0)
-                throw std::runtime_error(
+                fail(
                     "The integer width passed to " + name +
                     "() must be a positive integer");
             if (width > kMaxIntegerBits)
-                throw std::runtime_error(
+                fail(
                     "The integer width passed to " + name +
                     "() must be at most " + std::to_string(kMaxIntegerBits));
         }
@@ -341,19 +439,21 @@ std::unique_ptr<ASTNode> Parser::parseConversionCall(const std::string& name) {
         advance();
     }
     if (!matchSymbol(")"))
-        throw std::runtime_error("Expected ')' after " + name + " arguments");
+        fail("Expected ')' after " + name + " arguments");
     return call;
 }
 
-std::unique_ptr<ASTNode> Parser::parsePrimary() {
+inline std::unique_ptr<ASTNode> Parser::parsePrimary() {
     Token tok = current();
     if (tok.type == Token::Number) {
         auto num = std::make_unique<Number>(tok.value);
+        locate(num.get(), tok);
         advance();
         return num;
     }
     if (tok.type == Token::String) {
         auto str = std::make_unique<StringLiteral>(tok.value);
+        locate(str.get(), tok);
         advance();
         return str;
     }
@@ -365,33 +465,37 @@ std::unique_ptr<ASTNode> Parser::parsePrimary() {
         advance();
         if (matchSymbol("(")) {
             auto call = std::make_unique<Call>(name);
+            locate(call.get(), tok);
             if (!matchSymbol(")")) {
                 while (true) {
                     call->args.push_back(parseExpression());
                     if (matchSymbol(",")) continue;
                     if (matchSymbol(")")) break;
-                    throw std::runtime_error("Expected ',' or ')' in call arguments");
+                    fail("Expected ',' or ')' in call arguments");
                 }
             }
             return call;
         }
-        return std::make_unique<Variable>(name);
+        auto variable = std::make_unique<Variable>(name);
+        locate(variable.get(), tok);
+        return variable;
     }
     if (matchSymbol("(")) {
         auto expr = parseExpression();
-        if (!matchSymbol(")")) throw std::runtime_error("Expected ')'");
+        if (!matchSymbol(")")) fail("Expected ')'");
         return expr;
     }
     if (tok.type == Token::Keyword && tok.value == "input") {
         advance();
-        if (!matchSymbol("(")) throw std::runtime_error("Expected '(' after input");
+        if (!matchSymbol("(")) fail("Expected '(' after input");
         auto call = std::make_unique<Call>("input");
+        locate(call.get(), tok);
         if (!matchSymbol(")")) {
             while (true) {
                 call->args.push_back(parseExpression());
                 if (matchSymbol(",")) continue;
                 if (matchSymbol(")")) break;
-                throw std::runtime_error("Expected ',' or ')' in input arguments");
+                fail("Expected ',' or ')' in input arguments");
             }
         }
         return call;
@@ -401,19 +505,30 @@ std::unique_ptr<ASTNode> Parser::parsePrimary() {
          tok.value == "uint" || tok.value == "float")) {
         return parseConversionCall(tok.value);
     }
-    throw std::runtime_error("Unexpected token in expression: " + tok.value);
+    fail("Unexpected token in expression: " + tok.value);
 }
 
-std::unique_ptr<ASTNode> Parser::parseUnary() {
+inline std::unique_ptr<ASTNode> Parser::parseUnary() {
     if (current().type == Token::Symbol && current().value == "-") {
+        Token start = current();
         advance();
+        if (current().type == Token::Number) {
+            Token number = current();
+            auto literal = std::make_unique<Number>("-" + number.value);
+            locate(literal.get(), number);
+            locate(literal.get(), start);
+            advance();
+            return literal;
+        }
         auto operand = parseUnary();
-        return std::make_unique<UnaryOp>("-", std::move(operand));
+        auto node = std::make_unique<UnaryOp>("-", std::move(operand));
+        locate(node.get(), start);
+        return node;
     }
     return parsePostfix();
 }
 
-std::unique_ptr<ASTNode> Parser::parseBinaryOp(int minPrec) {
+inline std::unique_ptr<ASTNode> Parser::parseBinaryOp(int minPrec) {
     auto left = parseUnary();
     while (true) {
         if (current().type != Token::Symbol) break;
@@ -422,9 +537,12 @@ std::unique_ptr<ASTNode> Parser::parseBinaryOp(int minPrec) {
         if (prec < minPrec) break;
         if (op == "&&" || op == "||" || op == "==" || op == "!=" || op == ">" || op == "<" ||
             op == ">=" || op == "<=" || op == "+" || op == "-" || op == "*" || op == "/") {
+            Token start = current();
             advance();
             auto right = parseBinaryOp(prec + 1);
-            left = std::make_unique<BinaryOp>(op, std::move(left), std::move(right));
+            auto node = std::make_unique<BinaryOp>(op, std::move(left), std::move(right));
+            locate(node.get(), start);
+            left = std::move(node);
         } else {
             break;
         }
@@ -432,60 +550,66 @@ std::unique_ptr<ASTNode> Parser::parseBinaryOp(int minPrec) {
     return left;
 }
 
-std::unique_ptr<ASTNode> Parser::parseExpression() {
+inline std::unique_ptr<ASTNode> Parser::parseExpression() {
     return parseBinaryOp(0);
 }
 
-std::unique_ptr<ASTNode> Parser::parseCondition() {
-    return parseExpression();
-}
-
-std::unique_ptr<Block> Parser::parseBlock() {
-    if (!matchSymbol("{")) throw std::runtime_error("Expected '{'");
+inline std::unique_ptr<Block> Parser::parseBlock() {
+    Token start = current();
+    if (!matchSymbol("{")) fail("Expected '{'");
     auto block = std::make_unique<Block>();
+    locate(block.get(), start);
+    ++nestingDepth;
     while (!(current().type == Token::Symbol && current().value == "}") && current().type != Token::Eof) {
         block->statements.push_back(parseStatement());
     }
-    if (!matchSymbol("}")) throw std::runtime_error("Expected '}'");
+    --nestingDepth;
+    if (!matchSymbol("}")) fail("Expected '}'");
     return block;
 }
 
-std::unique_ptr<ASTNode> Parser::parseStatement() {
+inline std::unique_ptr<ASTNode> Parser::parseStatement() {
     Token tok = current();
     if (tok.type == Token::Keyword && tok.value == "import") {
+        if (nestingDepth > 0)
+            fail("imports can only appear at the top level");
         advance();
         if (current().type != Token::String) {
-            throw std::runtime_error("Expected string literal after 'import'");
+            fail("Expected string literal after 'import'");
         }
         auto imp = std::make_unique<ImportStmt>();
+        locate(imp.get(), tok);
         imp->path = current().value;
         advance();
         return imp;
     }
     if (tok.type == Token::Keyword && tok.value == "fn") {
+        if (nestingDepth > 0)
+            fail("functions can only be declared at the top level");
         advance();
         if (current().type != Token::Ident)
-            throw std::runtime_error("Expected function name after 'fn'");
+            fail("Expected function name after 'fn'");
         auto fn = std::make_unique<FunctionDecl>();
+        locate(fn.get(), tok);
         fn->name = current().value;
         advance();
 
         if (!matchSymbol("("))
-            throw std::runtime_error("Expected '(' after function name");
+            fail("Expected '(' after function name");
         if (!matchSymbol(")")) {
             while (true) {
                 if (current().type != Token::Ident)
-                    throw std::runtime_error("Expected parameter name");
+                    fail("Expected parameter name");
                 Param p;
                 p.name = current().value;
                 advance();
                 if (!matchSymbol(":"))
-                    throw std::runtime_error("Expected ':' after parameter name");
+                    fail("Expected ':' after parameter name");
                 p.type = parseTypeName();
                 fn->params.push_back(p);
                 if (matchSymbol(",")) continue;
                 if (matchSymbol(")")) break;
-                throw std::runtime_error("Expected ',' or ')' in parameter list");
+                fail("Expected ',' or ')' in parameter list");
             }
         }
 
@@ -500,6 +624,7 @@ std::unique_ptr<ASTNode> Parser::parseStatement() {
     if (tok.type == Token::Keyword && tok.value == "return") {
         advance();
         auto rs = std::make_unique<ReturnStmt>();
+        locate(rs.get(), tok);
         if (isExpressionStart(current())) {
             rs->value = parseExpression();
         }
@@ -507,10 +632,11 @@ std::unique_ptr<ASTNode> Parser::parseStatement() {
     }
     if (tok.type == Token::Keyword && tok.value == "var") {
         advance();
-        if (current().type != Token::Ident) throw std::runtime_error("Expected variable name after 'var'");
+        if (current().type != Token::Ident) fail("Expected variable name after 'var'");
         std::string name = current().value;
         advance();
         auto varDecl = std::make_unique<VarDecl>();
+        locate(varDecl.get(), tok);
         varDecl->name = name;
         if (matchSymbol(":")) {
             varDecl->type = parseTypeName();
@@ -522,22 +648,24 @@ std::unique_ptr<ASTNode> Parser::parseStatement() {
     }
     if (tok.type == Token::Keyword && tok.value == "let") {
         advance();
-        if (current().type != Token::Ident) throw std::runtime_error("Expected variable name after 'let'");
+        if (current().type != Token::Ident) fail("Expected variable name after 'let'");
         std::string name = current().value;
         advance();
         auto constDecl = std::make_unique<ConstDecl>();
+        locate(constDecl.get(), tok);
         constDecl->name = name;
         if (matchSymbol(":")) {
             constDecl->type = parseTypeName();
         }
-        if (!matchSymbol("=")) throw std::runtime_error("Expected '=' after constant declaration");
+        if (!matchSymbol("=")) fail("Expected '=' after constant declaration");
         constDecl->init = parseExpression();
         return constDecl;
     }
     if (tok.type == Token::Keyword && tok.value == "if") {
         advance();
         auto ifStmt = std::make_unique<IfStmt>();
-        ifStmt->condition = parseCondition();
+        locate(ifStmt.get(), tok);
+        ifStmt->condition = parseExpression();
         ifStmt->thenBlock = parseBlock();
         if (current().type == Token::Keyword && current().value == "else") {
             advance();
@@ -548,28 +676,34 @@ std::unique_ptr<ASTNode> Parser::parseStatement() {
     if (tok.type == Token::Keyword && tok.value == "while") {
         advance();
         auto whileStmt = std::make_unique<WhileStmt>();
-        whileStmt->condition = parseCondition();
+        locate(whileStmt.get(), tok);
+        whileStmt->condition = parseExpression();
         whileStmt->body = parseBlock();
         return whileStmt;
     }
     if (tok.type == Token::Keyword && tok.value == "break") {
         advance();
-        return std::make_unique<BreakStmt>();
+        auto node = std::make_unique<BreakStmt>();
+        locate(node.get(), tok);
+        return node;
     }
     if (tok.type == Token::Keyword && tok.value == "continue") {
         advance();
-        return std::make_unique<ContinueStmt>();
+        auto node = std::make_unique<ContinueStmt>();
+        locate(node.get(), tok);
+        return node;
     }
     if (tok.type == Token::Keyword && tok.value == "print") {
         advance();
-        if (!matchSymbol("(")) throw std::runtime_error("Expected '(' after print");
+        if (!matchSymbol("(")) fail("Expected '(' after print");
         auto printStmt = std::make_unique<PrintStmt>();
+        locate(printStmt.get(), tok);
         if (!matchSymbol(")")) {
             while (true) {
                 printStmt->args.push_back(parseExpression());
                 if (matchSymbol(",")) continue;
                 if (matchSymbol(")")) break;
-                throw std::runtime_error("Expected ',' or ')' in print arguments");
+                fail("Expected ',' or ')' in print arguments");
             }
         }
         return printStmt;
@@ -580,37 +714,41 @@ std::unique_ptr<ASTNode> Parser::parseStatement() {
         if (current().type == Token::Symbol && current().value == "[") {
             auto target = parseIndexChain(std::make_unique<Variable>(name));
             if (!matchSymbol("="))
-                throw std::runtime_error("Expected '=' after indexed assignment target");
+                fail("Expected '=' after indexed assignment target");
             auto assign = std::make_unique<Assign>();
+            locate(assign.get(), tok);
             assign->target = std::move(target);
             assign->value = parseExpression();
             return assign;
         }
         if (matchSymbol("=")) {
             auto assign = std::make_unique<Assign>();
+            locate(assign.get(), tok);
             assign->name = name;
             assign->value = parseExpression();
             return assign;
         } else if (matchSymbol("(")) {
             auto call = std::make_unique<Call>(name);
+            locate(call.get(), tok);
             if (!matchSymbol(")")) {
                 while (true) {
                     call->args.push_back(parseExpression());
                     if (matchSymbol(",")) continue;
                     if (matchSymbol(")")) break;
-                    throw std::runtime_error("Expected ',' or ')' in call arguments");
+                    fail("Expected ',' or ')' in call arguments");
                 }
             }
             return call;
         } else {
-            throw std::runtime_error("Unexpected identifier in statement, maybe missing '=' or '('?");
+            fail("Unexpected identifier in statement, maybe missing '=' or '('?");
         }
     }
-    throw std::runtime_error("Unexpected token in statement: " + tok.value);
+    fail("Unexpected token in statement: " + tok.value);
 }
 
-std::unique_ptr<Program> Parser::parseProgram() {
+inline std::unique_ptr<Program> Parser::parseProgram() {
     auto prog = std::make_unique<Program>();
+    locate(prog.get(), current());
     while (current().type != Token::Eof) {
         prog->statements.push_back(parseStatement());
     }
@@ -621,12 +759,19 @@ inline std::string resolveImportPath(const std::string& importPath,
                                      const std::string& currentFile) {
     namespace fs = std::filesystem;
 
+    auto normalize = [](const fs::path& path) {
+        std::error_code ec;
+        fs::path canonical = fs::weakly_canonical(fs::absolute(path), ec);
+        if (ec) return fs::absolute(path).lexically_normal().string();
+        return canonical.string();
+    };
+
     if (!currentFile.empty()) {
         fs::path p = fs::path(currentFile).parent_path() / importPath;
-        if (fs::exists(p)) return fs::absolute(p).string();
+        if (fs::exists(p)) return normalize(p);
     }
 
-    if (fs::exists(importPath)) return fs::absolute(importPath).string();
+    if (fs::exists(importPath)) return normalize(importPath);
 
     throw std::runtime_error("Cannot find import file: " + importPath);
 }
@@ -643,14 +788,30 @@ inline void processImports(Program& prog,
     for (auto& stmt : prog.statements) {
         if (stmt->type == NodeType::ImportStmt) {
             auto* imp = static_cast<ImportStmt*>(stmt.get());
-            std::string resolved = resolveImportPath(imp->path, basePath);
+            std::string resolved;
+            try {
+                resolved = resolveImportPath(imp->path, basePath);
+            } catch (const std::exception& e) {
+                std::string location;
+                if (!imp->file.empty()) location += imp->file + ":";
+                if (imp->line > 0)
+                    location += std::to_string(imp->line) + ":" +
+                                std::to_string(imp->column) + ": ";
+                throw std::runtime_error(location + e.what());
+            }
 
             if (importedFiles.count(resolved)) continue;
             importedFiles.insert(resolved);
 
             std::ifstream in(resolved);
             if (!in.is_open()) {
-                throw std::runtime_error("Cannot open import file: " + resolved);
+                std::string location;
+                if (!imp->file.empty()) location += imp->file + ":";
+                if (imp->line > 0)
+                    location += std::to_string(imp->line) + ":" +
+                                std::to_string(imp->column) + ": ";
+                throw std::runtime_error(location +
+                                         "Cannot open import file: " + resolved);
             }
             std::string code((std::istreambuf_iterator<char>(in)),
                              std::istreambuf_iterator<char>());
@@ -670,9 +831,9 @@ inline void processImports(Program& prog,
 std::unique_ptr<Program> parse(const std::string& code,
                                const std::string& basePath,
                                std::set<std::string>& importedFiles) {
-    Tokenizer tokenizer(code);
+    Tokenizer tokenizer(code, basePath);
     auto tokens = tokenizer.tokenize();
-    Parser parser(tokens);
+    Parser parser(tokens, basePath);
     auto prog = parser.parseProgram();
     processImports(*prog, basePath, importedFiles);
     return prog;
@@ -684,7 +845,7 @@ inline std::unique_ptr<Program> parse(const std::string& code,
     return parse(code, basePath, imported);
 }
 
-void printAST(const ASTNode* node, int indent = 0) {
+inline void printAST(const ASTNode* node, int indent = 0) {
     std::string prefix(indent * 2, ' ');
     switch (node->type) {
         case NodeType::Program: {

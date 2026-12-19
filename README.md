@@ -7,7 +7,9 @@ VastNova is a lightweight, statically typed programming language that compiles d
 ### Prerequisites
 - C++17 compiler (GCC or Clang)
 - LLVM 18.x with development headers
-- `clang` 18 (to compile generated IR)
+- `clang` 18 (to compile generated IR; the driver also falls back to `clang-18` or
+  `clang-17`, and `VASTNOVA_CC` selects a specific compiler)
+- `libquadmath` (needed by generated programs that print or parse `f128` values)
 - `llvm-config-18` or a `llvm-config` that reports LLVM 18.x
 
 VastNova targets the LLVM 18 C++ API. `build.sh` verifies the LLVM version and
@@ -24,6 +26,9 @@ cd vastnova
 ./build.sh
 ```
 
+If the executable bit is unavailable (for example on some filesystems), run
+`bash build.sh` instead.
+
 This produces the `vastnova` executable in the project root.
 
 ### Compile and Run a Program
@@ -39,6 +44,11 @@ Then compile and execute:
 ./vastnova hello.vn hello
 ./hello
 ```
+
+The default output is the input name without `.vn` (or `<input>.out` when there is no
+`.vn` suffix), and the driver refuses to overwrite the source file. LLVM IR is written to
+a temporary file and removed after compilation; use `--no-run` to write IR to an explicit
+output path (or `<input>.ll` when no path is given).
 
 Output:
 ```

@@ -8,6 +8,8 @@
 namespace vastnova {
 
 constexpr unsigned kMaxIntegerBits = 65535;
+constexpr unsigned long long kMaxArrayElements = 65535;
+constexpr unsigned long long kMaxArrayBytes = 1024ull * 1024ull;
 
 struct TypeInfo {
     enum Kind {
@@ -145,6 +147,20 @@ inline bool parseTypeInfo(const std::string& text, TypeInfo& out, std::string& e
         if (!parseTypeInfo(elementName, element, error)) return false;
         if (element.kind == TypeInfo::Void) {
             error = "array element type cannot be void";
+            return false;
+        }
+        unsigned long long elementBytes = 0;
+        if (element.kind == TypeInfo::Int)
+            elementBytes = (element.bits + 7ull) / 8ull;
+        else if (element.kind == TypeInfo::Float)
+            elementBytes = element.bits / 8ull;
+        else if (element.kind == TypeInfo::Str)
+            elementBytes = sizeof(void*);
+        if (lengthValue > kMaxArrayElements ||
+            (elementBytes != 0 && lengthValue > kMaxArrayBytes / elementBytes)) {
+            error = "array type is too large; the limit is " +
+                    std::to_string(kMaxArrayElements) + " elements and " +
+                    std::to_string(kMaxArrayBytes / (1024 * 1024)) + " MB";
             return false;
         }
         out = TypeInfo::arrayType(element, static_cast<unsigned>(lengthValue));
